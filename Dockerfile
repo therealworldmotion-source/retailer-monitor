@@ -19,6 +19,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Install bundled Chromium for patchright
 RUN python -m patchright install chromium
 
+# Plain (undisguised) Playwright Chromium for the Card Capital new-product scan
+RUN python -m playwright install chromium
+
 # Copy app code
 COPY . .
 

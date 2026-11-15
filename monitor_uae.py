@@ -5591,7 +5591,27 @@ CARDSCAP_PRODUCTS = [
     "/en/stellar-crown-booster-box/p138746709",
 ] + [u.strip() for u in os.environ.get("CARDSCAP_EXTRA_URLS", "").split(",") if "/p" in u]
 CARDSCAP_FULL_EVERY = 3
-_CARDSCAP = {"pass": 0}
+# Card Capital's Cloudflare answers "429 Just a moment" to bursts (~100 requests
+# in 2 min tripped it, 15 Nov 2026). Pages are read ~1.5 s apart and ANY 429/403
+# or challenge pauses the store: 10 min, doubling to 1 h, reset after a clean pass.
+CARDSCAP_BACKOFF_MIN = 600
+CARDSCAP_BACKOFF_MAX = 3600
+_CARDSCAP = {"pass": 0, "backoff_until": 0.0, "backoff": 0.0}
+
+
+def _cardscap_refused(r) -> bool:
+    if r is None:
+        return False
+    if r.status_code in (403, 429, 503):
+        return True
+    head = (r.text[:3000] if r.status_code == 200 else "").lower()
+    return "<title>just a moment" in head or "cf-chl" in head
+
+
+def _cardscap_back_off(why: str) -> None:
+    _CARDSCAP["backoff"] = min(CARDSCAP_BACKOFF_MAX, max(CARDSCAP_BACKOFF_MIN, _CARDSCAP["backoff"] * 2))
+    _CARDSCAP["backoff_until"] = time.time() + _CARDSCAP["backoff"]
+    log.warning("Card Capital: %s — pausing %d min", why, _CARDSCAP["backoff"] // 60)
 
 
 def _schema_product(html_text: str, url: str) -> dict | None:
@@ -5622,6 +5642,9 @@ def _schema_product(html_text: str, url: str) -> dict | None:
 
 async def check_cardscapital(state: dict, client: httpx.AsyncClient) -> dict:
     log.info("Checking Card Capital...")
+    if time.time() < _CARDSCAP["backoff_until"]:
+        log.info("Card Capital: paused after a 429 for another %d s", int(_CARDSCAP["backoff_until"] - time.time()))
+        return state
     try:
         await asyncio.sleep(random.uniform(1, 3))
         _CARDSCAP["pass"] += 1
@@ -5629,8 +5652,15 @@ async def check_cardscapital(state: dict, client: httpx.AsyncClient) -> dict:
         prev = state.get("cardscapital") or {}
         found: dict[str, dict] = {}
         failed = read = 0
-        for path in dict.fromkeys(CARDSCAP_PRODUCTS):
+        refused = False
+        meta = state.setdefault("_cardscap_meta", {})
+        await _cardscap_section_tripwire(state, client, meta)
+        for path in dict.fromkeys(CARDSCAP_PRODUCTS + list(meta.get("extra") or [])):
             was = prev.get(path)
+            if refused:
+                if was:
+                    found[path] = was             # paused mid-pass: keep what we knew
+                continue
             if (was and was.get("listed", True) and was.get("available") and not full
                     and not _dunez_hot(was.get("title", ""))):
                 found[path] = was
@@ -5641,7 +5671,14 @@ async def check_cardscapital(state: dict, client: httpx.AsyncClient) -> dict:
             except Exception as exc:
                 log.debug("Card Capital: %s %s", path, exc)
                 r = None
-            await asyncio.sleep(random.uniform(0.5, 1.0))
+            await asyncio.sleep(random.uniform(2.0, 3.0))
+            if _cardscap_refused(r):
+                refused = True
+                failed += 1
+                if was:
+                    found[path] = was
+                _cardscap_back_off(f"HTTP {r.status_code} on a product page")
+                continue
             if r is not None and r.status_code in (404, 410):
                 read += 1                         # deleted by the store: gone
                 continue
@@ -5656,12 +5693,192 @@ async def check_cardscapital(state: dict, client: httpx.AsyncClient) -> dict:
         if not read:
             log.warning("Card Capital: no product page answered (%d failed) — skipping pass", failed)
             return state
+        if not failed:
+            _CARDSCAP["backoff"] = 0.0            # clean pass: next refusal starts at 10 min again
         mark_ok(state, "cardscapital")
         log.info("Card Capital: %d products (%d pages read, %d failed), %d in stock",
                  len(found), read, failed, sum(1 for v in found.values() if v.get("available")))
         await _store_alerts(state, client, "cardscapital", "🏜️ CARD CAPITAL", prev, found, bool(failed))
     except Exception as exc:
         log.error("Card Capital check failed: %s", exc)
+    return state
+
+
+# Card Capital — finding NEW products (trial from 15 Nov 2026).
+#  * Section tripwire (no browser, every pass): the raw home page DOES list the
+#    category links, and Card Capital opens a section per set (Delta Reign, 30th,
+#    Pitch Black ...). A new section = a new set: ping + run discovery at once.
+#  * Browser discovery (every CARDSCAP_DISCOVER_EVERY s): a plain, undisguised
+#    headless Chromium (stock Playwright, no stealth script, no automation-flag
+#    tweaks) opens All Products and every section like a visitor and collects
+#    product links. New ones are read straight away: in stock = alert, sold out =
+#    watched silently. If Card Capital's Cloudflare refuses the browser, the
+#    trial reports it once and retries only every 6 h — no attempt to get past it.
+
+CARDSCAP_DISCOVER_EVERY = 900
+CARDSCAP_BLOCKED_RETRY  = 2 * 3600
+_CARDSCAP_CAT_RE = re.compile(r'href="(?:https://cardscapitalsa\.com)?/en/[^"]*?/(c\d{5,})"[^>]*>(.*?)</a>', re.S)
+
+
+def _cardscap_sections(html_text: str) -> dict:
+    import html as _html
+    out = {}
+    for cid, label in _CARDSCAP_CAT_RE.findall(html_text):
+        name = _html.unescape(re.sub(r"<[^>]+>|\s+", " ", label)).strip()
+        if cid not in out or (name and not out[cid]):
+            out[cid] = name
+    return out
+
+
+async def _cardscap_section_tripwire(state: dict, client, meta: dict) -> None:
+    try:
+        r = await client.get(f"{CARDSCAP_BASE}/en", headers=get_headers(f"{CARDSCAP_BASE}/"), timeout=30)
+    except Exception:
+        return
+    if _cardscap_refused(r):
+        _cardscap_back_off(f"HTTP {r.status_code} on the home page")
+        return
+    if r.status_code != 200:
+        return
+    cats = _cardscap_sections(r.text)
+    if len(cats) < 3:
+        return                                    # not the real page; never diff against it
+    known = meta.get("sections")
+    meta["sections"] = {**(known or {}), **cats}
+    if not known:
+        return                                    # first sight: baseline silently
+    added = {c: n for c, n in cats.items() if c not in known}
+    if added:
+        meta["discover_now"] = True
+        await send_telegram(
+            "<b>🆕 CARD CAPITAL — new section(s) on the site</b>\n"
+            + "\n".join(f'  📂 <a href="{CARDSCAP_BASE}/en/-/{c}">{n or c}</a>' for c, n in added.items())
+            + "\n<i>Usually a new set. Scanning it for products now.</i>",
+            client,
+        )
+        log.info("Card Capital: new section(s) %s", added)
+
+
+async def discover_cardscapital(state: dict, client: httpx.AsyncClient) -> dict:
+    meta = state.setdefault("_cardscap_meta", {})
+    now = time.time()
+    if now < _CARDSCAP["backoff_until"]:
+        return state                              # store asked us to slow down
+    if meta.get("trial") == "blocked" and now - float(meta.get("trial_at") or 0) < CARDSCAP_BLOCKED_RETRY:
+        return state
+    try:
+        from playwright.async_api import async_playwright as plain_playwright
+    except ImportError:
+        log.warning("Card Capital discovery: playwright not installed")
+        return state
+    sections = list((meta.get("sections") or {}).keys()) or ["c863789099"]
+    if "c863789099" in sections:                  # All Products first
+        sections.remove("c863789099")
+    sections = ["c863789099"] + sections
+    links: dict[str, bool] = {}
+    blocked = None
+    pages_ok = 0
+    try:
+        async with plain_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = await browser.new_page(viewport={"width": 1280, "height": 900})
+                for cid in sections:
+                    try:
+                        resp = await page.goto(f"{CARDSCAP_BASE}/en/-/{cid}", wait_until="domcontentloaded", timeout=45000)
+                    except Exception as exc:
+                        log.info("Card Capital discovery: %s %s", cid, type(exc).__name__)
+                        continue
+                    title = (await page.title() or "").lower()
+                    if "just a moment" in title or "attention required" in title or (resp and resp.status in (403, 429)):
+                        blocked = f"HTTP {resp.status if resp else '?'} / {title[:40]}"
+                        _cardscap_back_off(f"discovery refused ({blocked})")
+                        break
+                    n = -1
+                    for _ in range(20):
+                        await page.mouse.wheel(0, 900)
+                        await page.wait_for_timeout(700)
+                        m = await page.locator("custom-salla-product-card").count()
+                        if m and m == n:
+                            break
+                        n = m
+                    cards = await page.eval_on_selector_all(
+                        "custom-salla-product-card",
+                        "els => els.map(k => { const a = k.querySelector('a[href*=\"/p\"]'); "
+                        "return [a ? a.href.split('?')[0] : '', /out of stock/i.test(k.innerText)]; })")
+                    if cards:
+                        pages_ok += 1
+                    for href, oos in cards:
+                        m = re.search(r"(/en/[^?#]*?/p\d{5,})", href or "")
+                        if m:
+                            links[m.group(1)] = not oos
+                    await page.wait_for_timeout(random.randint(2500, 4000))
+            finally:
+                await browser.close()
+    except Exception as exc:
+        blocked = blocked or f"browser error: {type(exc).__name__}"
+        log.warning("Card Capital discovery failed: %s", exc)
+
+    known = set(CARDSCAP_PRODUCTS) | set(meta.get("extra") or [])
+    new_paths = [p for p in links if p not in known]
+    ok = pages_ok > 0                             # partial scans still count (and are used)
+    log.info("Card Capital discovery: %d section(s) rendered, %d product links, %d new%s",
+             pages_ok, len(links), len(new_paths), f", BLOCKED ({blocked})" if blocked else "")
+
+    # Trial report: once on first result, then only when the outcome flips.
+    outcome = "ok" if ok else "blocked"
+    if meta.get("trial") != outcome:
+        if ok:
+            msg = (f"<b>🧪 Card Capital new-product trial — WORKING</b>\n"
+                   f"The monitor's browser saw {len(links)} products across {pages_ok} sections "
+                   f"({len(new_paths)} not on the list yet). New Card Capital products will now be "
+                   f"picked up every {CARDSCAP_DISCOVER_EVERY // 60} min.")
+        else:
+            msg = (f"<b>🧪 Card Capital new-product trial — BLOCKED</b>\n"
+                   f"Card Capital refused the monitor's browser ({blocked or 'no products rendered'}). "
+                   f"Restocks of the known products are still watched; brand-new listings are not. "
+                   f"Retrying every {CARDSCAP_BLOCKED_RETRY // 3600} h.")
+        await send_telegram(msg, client)
+        meta["trial"] = outcome
+        meta["trial_at"] = now
+    if not ok:
+        meta["trial_at"] = now
+        return state
+    if not blocked:
+        meta["discover_now"] = False
+
+    if new_paths:
+        extra = meta.setdefault("extra", [])
+        st = state.setdefault("cardscapital", {})
+        fresh_in = []
+        for path in new_paths:
+            url = CARDSCAP_BASE + path
+            info = None
+            if time.time() >= _CARDSCAP["backoff_until"]:
+                try:
+                    r = await client.get(url, headers=get_headers(f"{CARDSCAP_BASE}/en"), timeout=30)
+                    if _cardscap_refused(r):
+                        _cardscap_back_off(f"HTTP {r.status_code} reading a new product")
+                    elif r.status_code == 200:
+                        info = _schema_product(r.text, url)
+                except Exception:
+                    pass
+                await asyncio.sleep(random.uniform(1.2, 2.0))
+            extra.append(path)
+            if info is None:
+                continue                         # the 3-min check reads it next pass
+            st[path] = info
+            if info["available"]:
+                fresh_in.append(info)
+        if fresh_in and st and len(st) > len(fresh_in):
+            tag = "🚨🎉 30th ANNIVERSARY — " if _is_30th(fresh_in) else ""
+            etb = "🚨 " if any(_is_etb_title(v.get("title", "")) for v in fresh_in) else ""
+            await send_telegram("\n".join(
+                [f"<b>{tag}{etb}🏜️ CARD CAPITAL — {len(fresh_in)} New In-Stock Product(s)!</b>"]
+                + [fmt_product(v) for v in fresh_in]), client)
+            log_events("cardscapital", "new", fresh_in)
+        log.info("Card Capital discovery: added %d product(s) to the watch (%d in stock)",
+                 len(new_paths), len(fresh_in))
     return state
 
 
@@ -6372,7 +6589,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
 
     # ── Timers ────────────────────────────────────────────────────────────────
     last_otakume = 0.0
-    last_virgin = last_virgin_op = last_legends = last_colorland = last_magrudy = last_zgames = last_geekay = last_little_things = last_little_things_op = last_toycorner = last_kinokuniya = last_kinokuniya_event = last_elctoys = last_kino_discovery = last_virgin_sitemap = last_lt_backend = last_amazon = last_pinca = last_toybox = last_onepiece = last_dabdoob = last_cruncharcade = last_waditcg = last_duneztcg = last_cardscapital = 0.0
+    last_virgin = last_virgin_op = last_legends = last_colorland = last_magrudy = last_zgames = last_geekay = last_little_things = last_little_things_op = last_toycorner = last_kinokuniya = last_kinokuniya_event = last_elctoys = last_kino_discovery = last_virgin_sitemap = last_lt_backend = last_amazon = last_pinca = last_toybox = last_onepiece = last_dabdoob = last_cruncharcade = last_waditcg = 0.0
     last_lorcana: dict[str, float] = {}   # per-Lorcana-watcher timers
     lorcana_announced = False             # one-time "Lorcana now live" banner
     last_ctx_refresh = 0.0
@@ -6501,6 +6718,50 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
                 log.error("Virgin discovery loop error: %s", exc)
             await asyncio.sleep(max(60.0, VIRGIN_DISCOVER_EVERY - (time.monotonic() - t0)))
 
+
+    # Paced per-product stores (each pass ~1 min of polite page reads) on their
+    # own loop so they never stall the main gather.
+    async def _paced_stores_loop() -> None:
+        nonlocal state
+        await asyncio.sleep(20)
+        last: dict[str, float] = {"cardscap_discovery": time.monotonic() - CARDSCAP_DISCOVER_EVERY + 120}
+        while True:
+            for key, fn, every in (("duneztcg", check_duneztcg, INTERVALS.get("duneztcg", 180)),
+                                   ("cardscapital", check_cardscapital, INTERVALS.get("cardscapital", 240)),
+                                   ("cardscap_discovery", discover_cardscapital, CARDSCAP_DISCOVER_EVERY)):
+                if key == "cardscap_discovery":
+                    # one loop for ALL Card Capital traffic: a check and a scan never overlap
+                    due = (time.monotonic() - last.get(key, 0.0) >= every
+                           or (state.get("_cardscap_meta") or {}).get("discover_now"))
+                    spaced = time.monotonic() - last.get("cardscapital", 0.0) >= 90
+                    if "cardscapital" in DISABLED_RETAILERS or not due or not spaced:
+                        continue
+                    last[key] = time.monotonic()
+                    try:
+                        state = await fn(state, client)
+                        save_state(state)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log.error("Card Capital discovery error: %s", exc)
+                    continue
+                if key in DISABLED_RETAILERS or time.monotonic() - last.get(key, 0.0) < every:
+                    continue
+                last[key] = time.monotonic()
+                try:
+                    state = await fn(state, client)
+                    ok = not check_is_stale(state, key, every)
+                    _mark(key, ok)
+                    if ok:
+                        _track_success(key)
+                    save_state(state)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.error("%s loop error: %s", key, exc)
+            await asyncio.sleep(10)
+
+    paced_stores_task = asyncio.create_task(_paced_stores_loop())
     virgin_watch_task = asyncio.create_task(_virgin_watch_loop())
     virgin_discover_task = asyncio.create_task(_virgin_discover_loop())
     probe_task = asyncio.create_task(run_block_probe(state))   # one-off diagnostic, see PROBE_ID
@@ -6637,13 +6898,8 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
                 headless_tasks.append(("waditcg", check_waditcg(state, client)))
                 last_waditcg = now
 
-            if "duneztcg" not in DISABLED_RETAILERS and now - last_duneztcg >= INTERVALS.get("duneztcg", 180):
-                headless_tasks.append(("duneztcg", check_duneztcg(state, client)))
-                last_duneztcg = now
-
-            if "cardscapital" not in DISABLED_RETAILERS and now - last_cardscapital >= INTERVALS.get("cardscapital", 180):
-                headless_tasks.append(("cardscapital", check_cardscapital(state, client)))
-                last_cardscapital = now
+            # DunezTCG and Card Capital run on their own loop (_paced_stores_loop):
+            # their paced passes take ~1 min and would stall this gather.
 
             if now - last_onepiece >= INTERVALS.get("onepiece", 180):
                 last_onepiece = now
@@ -6728,6 +6984,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         etb_task.cancel()
         virgin_watch_task.cancel()
         virgin_discover_task.cancel()
+        paced_stores_task.cancel()
         try:
             await headless_context.close()
         except Exception:
