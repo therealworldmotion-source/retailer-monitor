@@ -404,6 +404,7 @@ RETAILER_LABELS = {
     "waditcg_onepiece":          "🏴\u200d☠️ Wadi TCG (OP)",
     "duneztcg":                  "🏜️ DunezTCG",
     "duneztcg_onepiece":         "🏴\u200d☠️ DunezTCG (OP)",
+    "cardscapital":              "🏜️ Card Capital",
     "colorland_toys":            "🧩 Colorland Toys",
     "toycorner":                 "🧸 Toy Corner",
     "otakume":                   "🟡 Otakume",
@@ -5545,6 +5546,125 @@ async def check_duneztcg(state: dict, client: httpx.AsyncClient) -> dict:
     return state
 
 
+# ─── CARD CAPITAL (cardscapitalsa.com, Saudi Arabia, Salla store) ────────────
+# Salla builds its category grids in the browser and the store has no sitemap,
+# so the raw pages carry no product links. Each product page does carry
+# schema.org Product (name, SAR price, InStock/OutOfStock), so stock is read per
+# product. Product list collected 15 Nov 2026 from every category (33 products);
+# extend via env CARDSCAP_EXTRA_URLS (comma-separated /en/<slug>/p<id> paths).
+# Not found automatically: products Card Capital adds after that date.
+
+CARDSCAP_BASE = "https://cardscapitalsa.com"
+CARDSCAP_PRODUCTS = [
+    "/en/30th-2-pack-blister-double-wide-display/p1988232291",
+    "/en/30th-celebration-binder-collection/p2068318870",
+    "/en/30th-celebration-booster-bundle/p1892856219",
+    "/en/30th-celebration-elite-trainer-box/p1129033752",
+    "/en/30th-celebration-ex-tin/p117739838",
+    "/en/30th-celebration-greninja-ex-box/p184440999",
+    "/en/30th-celebration-mini-tin/p34215128",
+    "/en/30th-celebration-poster-collection/p1230809654",
+    "/en/30th-celebration-sylveon-ex-box/p1624507468",
+    "/en/ascended-heroes-booster-bundle/p1893831220",
+    "/en/ascended-heroes-ex-box/p651122859",
+    "/en/chaos-rising-booster-box/p1781684628",
+    "/en/chaos-rising-etb/p1647132754",
+    "/en/destined-rivals-elite-trainer-box/p435686068",
+    "/en/first-partner-illustration-collection-series-1/p1392699902",
+    "/en/first-partner-illustration-collection-series-3/p1756807814",
+    "/en/first-partner-series-2/p804130959",
+    "/en/lumiose-city-mini-tin/p1589305817",
+    "/en/mega-evolution-delta-reign-booster-bundle/p1230130684",
+    "/en/mega-evolution-delta-reign-booster-display-box/p667167576",
+    "/en/mega-evolution-delta-reign-elite-trainer-box/p1908101472",
+    "/en/mega-evolution-delta-reign-three-booster-blister-seel/p887490744",
+    "/en/mega-kangaskhan-ex-box/p701375798",
+    "/en/pitch-black-booster-box/p760321671",
+    "/en/pitch-black-booster-bundle/p466301580",
+    "/en/pitch-black-etb/p447338311",
+    "/en/pokemon-tcg-30th-celebration-ditto-premium-collection/p1020440305",
+    "/en/pokemon-tcg-30th-celebration-figure-collection/p1053873444",
+    "/en/pokemon-tcg-30th-celebration-ultra-premium-collection/p188036608",
+    "/en/pokemon-tcg-bulk-cards/p1109356347",
+    "/en/pokemon-tcg-scarlet-violet-prismatic-evolutions-super-premium-collection/p81165058",
+    "/en/sealed-prismatic-evolution-etb-en/p1592786257",
+    "/en/stellar-crown-booster-box/p138746709",
+] + [u.strip() for u in os.environ.get("CARDSCAP_EXTRA_URLS", "").split(",") if "/p" in u]
+CARDSCAP_FULL_EVERY = 3
+_CARDSCAP = {"pass": 0}
+
+
+def _schema_product(html_text: str, url: str) -> dict | None:
+    """schema.org Product (dict, list or @graph) → monitor entry; None if absent."""
+    for m in re.finditer(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html_text, re.S):
+        try:
+            d = json.loads(m.group(1))
+        except Exception:
+            continue
+        items = d if isinstance(d, list) else (d.get("@graph") or [d]) if isinstance(d, dict) else []
+        for x in items:
+            if not isinstance(x, dict) or x.get("@type") != "Product":
+                continue
+            o = x.get("offers") or {}
+            if isinstance(o, list):
+                o = o[0] if o else {}
+            avail = str(o.get("availability") or "")
+            if "Stock" not in avail and "PreOrder" not in avail:
+                continue
+            try:
+                price = f"{o.get('priceCurrency') or 'SAR'} {float(o.get('price')):,.2f}".replace(".00", "")
+            except Exception:
+                price = "N/A"
+            return {"title": x.get("name") or "", "url": url, "price": price,
+                    "available": avail.endswith("/InStock") or avail.endswith("/PreOrder")}
+    return None
+
+
+async def check_cardscapital(state: dict, client: httpx.AsyncClient) -> dict:
+    log.info("Checking Card Capital...")
+    try:
+        await asyncio.sleep(random.uniform(1, 3))
+        _CARDSCAP["pass"] += 1
+        full = _CARDSCAP["pass"] % CARDSCAP_FULL_EVERY == 1
+        prev = state.get("cardscapital") or {}
+        found: dict[str, dict] = {}
+        failed = read = 0
+        for path in dict.fromkeys(CARDSCAP_PRODUCTS):
+            was = prev.get(path)
+            if (was and was.get("listed", True) and was.get("available") and not full
+                    and not _dunez_hot(was.get("title", ""))):
+                found[path] = was
+                continue
+            url = CARDSCAP_BASE + path
+            try:
+                r = await client.get(url, headers=get_headers(f"{CARDSCAP_BASE}/en"), timeout=30)
+            except Exception as exc:
+                log.debug("Card Capital: %s %s", path, exc)
+                r = None
+            await asyncio.sleep(random.uniform(0.5, 1.0))
+            if r is not None and r.status_code in (404, 410):
+                read += 1                         # deleted by the store: gone
+                continue
+            info = _schema_product(r.text, url) if (r is not None and r.status_code == 200) else None
+            if info is None:
+                failed += 1
+                if was:
+                    found[path] = was
+                continue
+            read += 1
+            found[path] = info
+        if not read:
+            log.warning("Card Capital: no product page answered (%d failed) — skipping pass", failed)
+            return state
+        mark_ok(state, "cardscapital")
+        log.info("Card Capital: %d products (%d pages read, %d failed), %d in stock",
+                 len(found), read, failed, sum(1 for v in found.values() if v.get("available")))
+        await _store_alerts(state, client, "cardscapital", "🏜️ CARD CAPITAL", prev, found, bool(failed))
+    except Exception as exc:
+        log.error("Card Capital check failed: %s", exc)
+    return state
+
+
 # ─── LITTLE THINGS ME (Shopify JSON) ─────────────────────────────────────────
 
 LT_SEARCH_EVERY = 5
@@ -6154,6 +6274,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         "cruncharcade":         {"label": "🎮 Crunch Arcade",          "ok": None, "time": ""},
         "waditcg":              {"label": "🏜️ Wadi TCG",               "ok": None, "time": ""},
         "duneztcg":             {"label": "🏜️ DunezTCG",               "ok": None, "time": ""},
+        "cardscapital":         {"label": "🏜️ Card Capital",           "ok": None, "time": ""},
         "legends_onepiece":     {"label": "🏴‍☠️ Legends (OP)",      "ok": None, "time": ""},
         "otakume_onepiece":     {"label": "🏴‍☠️ Otakume (OP)",      "ok": None, "time": ""},
     }
@@ -6217,7 +6338,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         "little_things", "little_things_onepiece", "lt_30th", "littlethings_backend",
         "little_things_lorcana", "otakume", "otakume_onepiece", "otakume_lorcana",
         "pinca", "toybox", "elctoys", "kinokuniya", "kinokuniya_lorcana",
-        "cruncharcade", "waditcg", "duneztcg",
+        "cruncharcade", "waditcg", "duneztcg", "cardscapital",
     }
 
     # A site that fails, gets one check through, then fails again used to ping
@@ -6251,7 +6372,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
 
     # ── Timers ────────────────────────────────────────────────────────────────
     last_otakume = 0.0
-    last_virgin = last_virgin_op = last_legends = last_colorland = last_magrudy = last_zgames = last_geekay = last_little_things = last_little_things_op = last_toycorner = last_kinokuniya = last_kinokuniya_event = last_elctoys = last_kino_discovery = last_virgin_sitemap = last_lt_backend = last_amazon = last_pinca = last_toybox = last_onepiece = last_dabdoob = last_cruncharcade = last_waditcg = last_duneztcg = 0.0
+    last_virgin = last_virgin_op = last_legends = last_colorland = last_magrudy = last_zgames = last_geekay = last_little_things = last_little_things_op = last_toycorner = last_kinokuniya = last_kinokuniya_event = last_elctoys = last_kino_discovery = last_virgin_sitemap = last_lt_backend = last_amazon = last_pinca = last_toybox = last_onepiece = last_dabdoob = last_cruncharcade = last_waditcg = last_duneztcg = last_cardscapital = 0.0
     last_lorcana: dict[str, float] = {}   # per-Lorcana-watcher timers
     lorcana_announced = False             # one-time "Lorcana now live" banner
     last_ctx_refresh = 0.0
@@ -6519,6 +6640,10 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
             if "duneztcg" not in DISABLED_RETAILERS and now - last_duneztcg >= INTERVALS.get("duneztcg", 180):
                 headless_tasks.append(("duneztcg", check_duneztcg(state, client)))
                 last_duneztcg = now
+
+            if "cardscapital" not in DISABLED_RETAILERS and now - last_cardscapital >= INTERVALS.get("cardscapital", 180):
+                headless_tasks.append(("cardscapital", check_cardscapital(state, client)))
+                last_cardscapital = now
 
             if now - last_onepiece >= INTERVALS.get("onepiece", 180):
                 last_onepiece = now
