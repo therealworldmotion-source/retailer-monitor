@@ -400,6 +400,10 @@ RETAILER_LABELS = {
     "amazon_onepiece":           "🏴\u200d☠️ Amazon (OP)",
     "dabdoob":                   "🧸 Dabdoob",
     "cruncharcade":              "🎮 Crunch Arcade",
+    "waditcg":                   "🏜️ Wadi TCG",
+    "waditcg_onepiece":          "🏴\u200d☠️ Wadi TCG (OP)",
+    "duneztcg":                  "🏜️ DunezTCG",
+    "duneztcg_onepiece":         "🏴\u200d☠️ DunezTCG (OP)",
     "colorland_toys":            "🧩 Colorland Toys",
     "toycorner":                 "🧸 Toy Corner",
     "otakume":                   "🟡 Otakume",
@@ -5292,6 +5296,255 @@ async def check_cruncharcade(state: dict, client: httpx.AsyncClient) -> dict:
     return state
 
 
+# ─── SAUDI TCG STORES — shared alert rule ────────────────────────────────────
+# Added 15 Nov 2026 at Gurps' request. Same rule as every other store: alert
+# only on stock you can buy (a new product already in stock, or a known one
+# coming back). New out-of-stock listings are remembered silently. A pass that
+# lost a request keeps everything it did not see; a full pass needs a product to
+# be missing twice before it counts as gone (_age_missing).
+
+async def _store_alerts(state: dict, client, key: str, headline: str,
+                        prev: dict, current: dict, partial: bool) -> None:
+    if not prev and not current:
+        return                                  # nothing listed yet: arm on first product
+    if not prev:
+        in_stock = [v for v in current.values() if v.get("available")]
+        lines = [f"<b>{headline} — Monitoring Started ({len(current)} products)</b>"]
+        if in_stock:
+            lines.append(f"\n✅ <b>In Stock ({len(in_stock)}):</b>")
+            lines += [fmt_product(v) for v in in_stock[:25]]
+            if len(in_stock) > 25:
+                lines.append(f"  … and {len(in_stock) - 25} more")
+        oos = len(current) - len(in_stock)
+        if oos:
+            lines.append(f"\n❌ Out of stock: {oos}")
+        await send_telegram("\n".join(lines), client)
+        log.info("%s: baseline sent (%d products)", key, len(current))
+    else:
+        new_in, restocked, new_oos = [], [], 0
+        for k, v in current.items():
+            p = prev.get(k)
+            if p is None:
+                if v.get("available"):
+                    new_in.append(v)
+                else:
+                    new_oos += 1
+            elif v.get("available") and not p.get("available"):
+                restocked.append(v)
+        if new_oos:
+            log.info("%s: %d new listing(s) out of stock (not alerting)", key, new_oos)
+        for group, head, icon in ((new_in, "New In-Stock Product(s)!", ""), (restocked, "Back In Stock!", "✅")):
+            if not group:
+                continue
+            tag = "🚨🎉 30th ANNIVERSARY — " if _is_30th(group) else ""
+            etb = "🚨 " if any(_is_etb_title(g.get("title", "")) for g in group) else ""
+            lines = [f"<b>{tag}{etb}{headline} — {len(group)} {head}</b>"]
+            lines += [fmt_product(g, icon) for g in group]
+            await send_telegram("\n".join(lines), client)
+            log_events(key, "new" if group is new_in else "restock", group)
+        await alert_price_changes(key, headline, prev, current, client)
+        if not (new_in or restocked):
+            log.info("%s: no changes", key)
+    if partial:
+        state[key] = {**prev, **current}
+    else:
+        state[key], _ = _age_missing(prev, current)
+
+
+# ─── WADI TCG (waditcg.com, Saudi Arabia, WooCommerce Store API) ─────────────
+# Open WooCommerce Blocks REST API, prices in SAR. Its own "Pokémon" (107) and
+# "One Piece" (102) categories, plus a keyword search for anything filed
+# elsewhere.
+
+WADI_BASE = "https://waditcg.com"
+WADI_API  = f"{WADI_BASE}/wp-json/wc/store/v1/products"
+WADI_GAMES = {
+    "waditcg":          {"category": 107, "search": ("pokemon", "pokémon"), "match": is_pokemon_title,
+                         "headline": "🏜️ WADI TCG"},
+    "waditcg_onepiece": {"category": 102, "search": ("one piece",),
+                         "match": lambda t: "one piece" in strip_accents(t),
+                         "headline": "🏴‍☠️ WADI TCG (ONE PIECE)"},
+}
+
+
+def _woo_entry(p: dict) -> dict:
+    import html as _html
+    prices = p.get("prices") or {}
+    price = "N/A"
+    try:
+        minor = int(prices.get("currency_minor_unit", 2))
+        val = float(prices.get("price")) / (10 ** minor)
+        price = f"{prices.get('currency_code') or 'SAR'} {val:,.2f}".replace(".00", "")
+    except Exception:
+        pass
+    return {
+        "title":     _html.unescape(p.get("name") or ""),
+        "url":       p.get("permalink") or "",
+        "price":     price,
+        "available": bool(p.get("is_in_stock")),
+    }
+
+
+async def check_waditcg(state: dict, client: httpx.AsyncClient) -> dict:
+    log.info("Checking Wadi TCG...")
+    try:
+        await asyncio.sleep(random.uniform(1, 3))
+        failed = False
+
+        async def _page(url: str) -> list:
+            nonlocal failed
+            try:
+                r = await client.get(url, headers=get_json_headers(), timeout=30)
+            except Exception as exc:
+                log.warning("Wadi TCG: %s for %s", type(exc).__name__, url)
+                failed = True
+                return []
+            if r.status_code == 400:
+                return []                       # WooCommerce: page past the last one
+            if r.status_code != 200:
+                log.warning("Wadi TCG: HTTP %s for %s", r.status_code, url)
+                failed = True
+                return []
+            try:
+                data = r.json()
+                return data if isinstance(data, list) else []
+            except Exception:
+                failed = True
+                return []
+
+        for key, g in WADI_GAMES.items():
+            found: dict[str, dict] = {}
+            for pg in range(1, 6):              # the store's own category: trusted
+                rows = await _page(f"{WADI_API}?category={g['category']}&per_page=100&page={pg}")
+                for p in rows:
+                    if not title_excluded(p.get("name") or ""):
+                        found[str(p.get("id"))] = _woo_entry(p)
+                await asyncio.sleep(random.uniform(0.4, 0.9))
+                if len(rows) < 100:
+                    break
+            for term in g["search"]:            # keyword extras must match the game
+                for p in await _page(f"{WADI_API}?search={urllib.parse.quote_plus(term)}&per_page=100&page=1"):
+                    t = p.get("name") or ""
+                    if str(p.get("id")) not in found and g["match"](t) and not title_excluded(t):
+                        found[str(p.get("id"))] = _woo_entry(p)
+                await asyncio.sleep(random.uniform(0.4, 0.9))
+            if not found:
+                log.warning("Wadi TCG: no products for %s", key)
+                continue
+            mark_ok(state, key)
+            log.info("Wadi TCG (%s): %d products, %d in stock%s", key, len(found),
+                     sum(1 for v in found.values() if v["available"]), " (partial pass)" if failed else "")
+            await _store_alerts(state, client, key, g["headline"], state.get(key) or {}, found, failed)
+    except Exception as exc:
+        log.error("Wadi TCG check failed: %s", exc)
+    return state
+
+
+# ─── DUNEZ TCG (duneztcg.com, Saudi Arabia, Zid store) ───────────────────────
+# Card-only store. Its public product sitemap lists every product (~40); each
+# English product page (/en/products/<slug>) carries schema.org name, SAR price
+# and InStock/OutOfStock. Product pages are read every pass where speed matters
+# (new, sold out, or a hot product); others every DUNEZ_FULL_EVERY passes.
+
+DUNEZ_BASE       = "https://duneztcg.com"
+DUNEZ_SITEMAP    = f"{DUNEZ_BASE}/sitemap_products.xml"
+DUNEZ_FULL_EVERY = 3
+_DUNEZ = {"pass": 0}
+_DUNEZ_OP_RE = re.compile(r"one[\s-]?piece|ون[\s-]?بيس|(?:^|[\s-])(?:op|eb|prb)-?\d{2}(?:[\s-]|$)", re.I)
+
+
+def _dunez_product(html_text: str, url: str) -> dict | None:
+    for m in re.finditer(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html_text, re.S):
+        try:
+            d = json.loads(m.group(1))
+        except Exception:
+            continue
+        if not isinstance(d, dict) or d.get("@type") != "Product":
+            continue
+        o = d.get("offers") or {}
+        if isinstance(o, list):
+            o = o[0] if o else {}
+        avail = str(o.get("availability") or "")
+        if "Stock" not in avail and "PreOrder" not in avail:
+            return None
+        price = o.get("price")
+        try:
+            price = f"{o.get('priceCurrency') or 'SAR'} {float(price):,.2f}".replace(".00", "")
+        except Exception:
+            price = "N/A"
+        return {"title": d.get("name") or "", "url": url, "price": price,
+                "available": avail.endswith("/InStock") or avail.endswith("/PreOrder")}
+    return None
+
+
+def _dunez_hot(title: str) -> bool:
+    t = strip_accents(title)
+    return (_is_etb_title(title) or "30th" in t or "booster box" in t or "booster bundle" in t
+            or "premium" in t or "pre-order" in t or "pre order" in t)
+
+
+async def check_duneztcg(state: dict, client: httpx.AsyncClient) -> dict:
+    log.info("Checking DunezTCG...")
+    try:
+        await asyncio.sleep(random.uniform(1, 3))
+        try:
+            r = await client.get(DUNEZ_SITEMAP, headers=get_headers(f"{DUNEZ_BASE}/"), timeout=30)
+        except Exception as exc:
+            log.warning("DunezTCG: sitemap %s", type(exc).__name__)
+            return state
+        if r.status_code != 200 or "<urlset" not in r.text:
+            log.warning("DunezTCG: sitemap HTTP %s — skipping pass", r.status_code)
+            return state
+        slugs = [u.rsplit("/products/", 1)[-1] for u in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", r.text)
+                 if "/products/" in u]
+        if not slugs:
+            log.warning("DunezTCG: sitemap had no products — skipping pass")
+            return state
+
+        _DUNEZ["pass"] += 1
+        full = _DUNEZ["pass"] % DUNEZ_FULL_EVERY == 1
+        prev_all = {**(state.get("duneztcg") or {}), **(state.get("duneztcg_onepiece") or {})}
+        found: dict[str, dict] = {}
+        failed = read = 0
+        for slug in slugs:
+            was = prev_all.get(slug)
+            if (was and was.get("listed", True) and was.get("available") and not full
+                    and not _dunez_hot(was.get("title", ""))):
+                found[slug] = was
+                continue
+            url = f"{DUNEZ_BASE}/en/products/{slug}"
+            try:
+                pr = await client.get(url, headers=get_headers(f"{DUNEZ_BASE}/en/"), timeout=30)
+                info = _dunez_product(pr.text, url) if pr.status_code == 200 else None
+            except Exception as exc:
+                log.debug("DunezTCG: %s %s", slug, exc)
+                info = None
+            await asyncio.sleep(random.uniform(0.5, 1.0))
+            if info is None:
+                failed += 1
+                if was:
+                    found[slug] = was           # keep what we knew
+                continue
+            read += 1
+            found[slug] = info
+
+        if not read and failed:
+            log.warning("DunezTCG: no product page answered (%d failed) — skipping pass", failed)
+            return state
+        groups = {"duneztcg": {}, "duneztcg_onepiece": {}}
+        for slug, v in found.items():
+            hay = f"{v.get('title', '')} {urllib.parse.unquote(slug)}"
+            groups["duneztcg_onepiece" if _DUNEZ_OP_RE.search(hay) else "duneztcg"][slug] = v
+        log.info("DunezTCG: %d products (%d pages read, %d failed), %d in stock",
+                 len(found), read, failed, sum(1 for v in found.values() if v.get("available")))
+        for key, headline in (("duneztcg", "🏜️ DUNEZ TCG"), ("duneztcg_onepiece", "🏴‍☠️ DUNEZ TCG (ONE PIECE)")):
+            mark_ok(state, key)
+            await _store_alerts(state, client, key, headline, state.get(key) or {}, groups[key], bool(failed))
+    except Exception as exc:
+        log.error("DunezTCG check failed: %s", exc)
+    return state
+
+
 # ─── LITTLE THINGS ME (Shopify JSON) ─────────────────────────────────────────
 
 LT_SEARCH_EVERY = 5
@@ -5899,6 +6152,8 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         "amazon_onepiece":     {"label": "🏴‍☠️ Amazon (OP)",      "ok": None, "time": ""},
         "dabdoob":              {"label": "🧸 Dabdoob",               "ok": None, "time": ""},
         "cruncharcade":         {"label": "🎮 Crunch Arcade",          "ok": None, "time": ""},
+        "waditcg":              {"label": "🏜️ Wadi TCG",               "ok": None, "time": ""},
+        "duneztcg":             {"label": "🏜️ DunezTCG",               "ok": None, "time": ""},
         "legends_onepiece":     {"label": "🏴‍☠️ Legends (OP)",      "ok": None, "time": ""},
         "otakume_onepiece":     {"label": "🏴‍☠️ Otakume (OP)",      "ok": None, "time": ""},
     }
@@ -5962,7 +6217,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         "little_things", "little_things_onepiece", "lt_30th", "littlethings_backend",
         "little_things_lorcana", "otakume", "otakume_onepiece", "otakume_lorcana",
         "pinca", "toybox", "elctoys", "kinokuniya", "kinokuniya_lorcana",
-        "cruncharcade",
+        "cruncharcade", "waditcg", "duneztcg",
     }
 
     # A site that fails, gets one check through, then fails again used to ping
@@ -5996,7 +6251,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
 
     # ── Timers ────────────────────────────────────────────────────────────────
     last_otakume = 0.0
-    last_virgin = last_virgin_op = last_legends = last_colorland = last_magrudy = last_zgames = last_geekay = last_little_things = last_little_things_op = last_toycorner = last_kinokuniya = last_kinokuniya_event = last_elctoys = last_kino_discovery = last_virgin_sitemap = last_lt_backend = last_amazon = last_pinca = last_toybox = last_onepiece = last_dabdoob = last_cruncharcade = 0.0
+    last_virgin = last_virgin_op = last_legends = last_colorland = last_magrudy = last_zgames = last_geekay = last_little_things = last_little_things_op = last_toycorner = last_kinokuniya = last_kinokuniya_event = last_elctoys = last_kino_discovery = last_virgin_sitemap = last_lt_backend = last_amazon = last_pinca = last_toybox = last_onepiece = last_dabdoob = last_cruncharcade = last_waditcg = last_duneztcg = 0.0
     last_lorcana: dict[str, float] = {}   # per-Lorcana-watcher timers
     lorcana_announced = False             # one-time "Lorcana now live" banner
     last_ctx_refresh = 0.0
@@ -6256,6 +6511,14 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
             if "cruncharcade" not in DISABLED_RETAILERS and now - last_cruncharcade >= INTERVALS.get("cruncharcade", 120):
                 headless_tasks.append(("cruncharcade", check_cruncharcade(state, client)))
                 last_cruncharcade = now
+
+            if "waditcg" not in DISABLED_RETAILERS and now - last_waditcg >= INTERVALS.get("waditcg", 120):
+                headless_tasks.append(("waditcg", check_waditcg(state, client)))
+                last_waditcg = now
+
+            if "duneztcg" not in DISABLED_RETAILERS and now - last_duneztcg >= INTERVALS.get("duneztcg", 180):
+                headless_tasks.append(("duneztcg", check_duneztcg(state, client)))
+                last_duneztcg = now
 
             if now - last_onepiece >= INTERVALS.get("onepiece", 180):
                 last_onepiece = now
