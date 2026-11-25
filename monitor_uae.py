@@ -305,7 +305,9 @@ def get_json_headers() -> dict:
 def load_state() -> dict:
     if STATE_FILE.exists():
         try:
-            return json.loads(STATE_FILE.read_text())
+            st = json.loads(STATE_FILE.read_text())
+            _PRICE_LOWS.update(st.get("_price_lows") or {})
+            return st
         except (json.JSONDecodeError, Exception):
             pass
     return {
@@ -339,6 +341,7 @@ def save_state(state: dict) -> None:
     """Atomic write: a SIGKILL mid-write previously truncated state_uae.json,
     which load_state silently swallowed → every retailer re-baselined."""
     try:
+        state["_price_lows"] = _PRICE_LOWS          # price-drop "new low" memory survives restarts
         tmp = STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, indent=2))
         os.replace(tmp, STATE_FILE)
@@ -749,10 +752,41 @@ def detect_price_changes(prev: dict, current: dict, min_pct: float | None = None
     return drops, rises
 
 
+PRICE_LOW_WINDOW = 7 * 86400
+_PRICE_LOWS: dict = {}     # state_key -> {product: [lowest price seen, when]}; persisted via state
+
+
 async def alert_price_changes(state_key: str, headline: str, prev: dict, current: dict,
-                              client: httpx.AsyncClient) -> None:
-    """Send a price-drop alert (loud) and a price-rise note (quiet)."""
+                              client: httpx.AsyncClient, state: dict | None = None) -> None:
+    """Send a price-drop alert (loud) and a price-rise note (quiet).
+
+    A drop only alerts when it is the lowest price seen for that product in
+    PRICE_LOW_WINDOW: prices that bounce between sellers (Amazon: 199 -> 189 ->
+    199 -> 189) sent a "PRICE DROP" every time they dipped back (25 Nov 2026:
+    96 in 48 h)."""
     drops, rises = detect_price_changes(prev, current)
+    lows = _PRICE_LOWS.setdefault(state_key, {})
+    now = time.time()
+    new_lows = []
+    for d in drops:
+        key = str(d[0].get("url") or d[0].get("title") or "")
+        nv = price_value(d[0].get("price"))
+        low = lows.get(key)
+        if nv is not None and (low is None or now - low[1] > PRICE_LOW_WINDOW or nv < low[0] - 0.009):
+            new_lows.append(d)
+    for k, v in (current or {}).items():           # remember every price seen, not just alerted ones
+        if not isinstance(v, dict):
+            continue
+        key = str(v.get("url") or v.get("title") or k)
+        pv = price_value(v.get("price"))
+        if pv is None or pv <= 0:
+            continue
+        low = lows.get(key)
+        if low is None or now - low[1] > PRICE_LOW_WINDOW or pv <= low[0]:
+            lows[key] = [pv, now if (low is None or pv < low[0] or now - low[1] > PRICE_LOW_WINDOW) else low[1]]
+    if len(drops) != len(new_lows):
+        log.info("%s: %d price drop(s) not a new 7-day low (not alerting)", state_key, len(drops) - len(new_lows))
+    drops = new_lows
     if drops:
         lines = [f"<b>💰 {headline} — {len(drops)} PRICE DROP(S)!</b>"]
         for pd, oldp, newp, pct in sorted(drops, key=lambda x: x[3]):
@@ -5304,6 +5338,10 @@ async def check_cruncharcade(state: dict, client: httpx.AsyncClient) -> dict:
 # lost a request keeps everything it did not see; a full pass needs a product to
 # be missing twice before it counts as gone (_age_missing).
 
+STORE_RESTOCK_MIN_OOS = 2          # sold-out passes in a row before a return counts as a restock
+STORE_ALERT_COOLDOWN  = 3 * 3600   # one new/restock alert per product per 3 h
+
+
 async def _store_alerts(state: dict, client, key: str, headline: str,
                         prev: dict, current: dict, partial: bool) -> None:
     if not prev and not current:
@@ -5322,16 +5360,35 @@ async def _store_alerts(state: dict, client, key: str, headline: str,
         await send_telegram("\n".join(lines), client)
         log.info("%s: baseline sent (%d products)", key, len(current))
     else:
+        # Low-stock items flip to sold out for one pass while a buyer sits at
+        # checkout, then return (Wadi, 25 Nov 2026: 98 "Back In Stock" in 48 h).
+        # A restock counts only after >= STORE_RESTOCK_MIN_OOS sold-out passes in a
+        # row, and each product alerts at most once per STORE_ALERT_COOLDOWN.
+        now = time.time()
+        for k, v in current.items():
+            p = prev.get(k) or {}
+            # entries saved before this rule existed have no _oos: a sold-out one counts as long gone
+            p_oos = int(p.get("_oos", 0 if p.get("available", True) else STORE_RESTOCK_MIN_OOS) or 0)
+            v["_oos"] = 0 if v.get("available") else p_oos + 1
+            v["_alerted"] = p.get("_alerted", 0)
         new_in, restocked, new_oos = [], [], 0
         for k, v in current.items():
             p = prev.get(k)
             if p is None:
                 if v.get("available"):
                     new_in.append(v)
+                    v["_alerted"] = now
                 else:
                     new_oos += 1
             elif v.get("available") and not p.get("available"):
-                restocked.append(v)
+                long_gone = (int(p.get("_oos", STORE_RESTOCK_MIN_OOS) or 0) >= STORE_RESTOCK_MIN_OOS
+                             or not p.get("listed", True))
+                cooled = now - float(p.get("_alerted") or 0) >= STORE_ALERT_COOLDOWN
+                if long_gone and cooled:
+                    restocked.append(v)
+                    v["_alerted"] = now
+                else:
+                    log.info("%s: %s back after a brief blip (not alerting)", key, v.get("title", "")[:60])
         if new_oos:
             log.info("%s: %d new listing(s) out of stock (not alerting)", key, new_oos)
         for group, head, icon in ((new_in, "New In-Stock Product(s)!", ""), (restocked, "Back In Stock!", "✅")):
@@ -6320,15 +6377,26 @@ async def check_little_things_onepiece(state: dict, client: httpx.AsyncClient) -
         # Newest-published store-wide feed (mirrors Kinokuniya's KINO_FEED_URL):
         # a One Piece TCG product filed outside the one-piece-tcg collection — or
         # a brand-new listing — appears at the top of /products.json early.
+        feed_ok = False
         try:
             fr = await _lt_fetch(LT_FEED_URL, timeout=30)
             if fr.status_code == 200:
                 for fp in json.loads(fr.content).get("products", []):
                     h = fp.get("handle")
                     if h and h not in current and _lt_is_onepiece_tcg(fp.get("title", "")):
-                        current[h] = _lt_from_feed(fp)
+                        current[h] = {**_lt_from_feed(fp), "src": "feed"}
+                feed_ok = True
+            else:
+                log.warning("Little Things OP: newest feed HTTP %s", fr.status_code)
         except Exception as exc:
             log.warning("Little Things OP: newest feed failed: %s", exc)
+        # A product seen only in the newest-products feed must not drop out of
+        # state when that one request fails, or the next good pass re-announces
+        # it as "New In-Stock" (25 Nov 2026: 84 repeats in 48 h).
+        if not feed_ok:
+            for h, v in (state.get("little_things_onepiece") or {}).items():
+                if h not in current and isinstance(v, dict) and v.get("src") == "feed":
+                    current[h] = v
 
         if not current:
             log.warning("Little Things OP: no One Piece products found")
@@ -6379,7 +6447,9 @@ async def check_little_things_onepiece(state: dict, client: httpx.AsyncClient) -
             if not (new_products or restocked):
                 log.info("Little Things OP: no changes")
 
-        state["little_things_onepiece"] = current
+        # Two-miss rule instead of replacing state: a product that drops out of
+        # one pass is kept, so its return is not "new" again.
+        state["little_things_onepiece"], _ = _age_missing(prev, current) if prev else (current, [])
 
     except Exception as exc:
         log.error("Little Things OP check failed: %s", exc)
