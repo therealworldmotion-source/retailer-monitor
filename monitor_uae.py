@@ -2294,11 +2294,23 @@ ETB_ALARM_SHOPIFY_HOSTS = ("kinokuniya.ae", "pinca.ae", "elctoys.com", "littleth
                            "toybox.ae", "otakume.com")
 ETB_ALARM_ACK_WORDS = ("ok", "okay", "k", "got it", "gotit", "ack", "done", "👍")
 _ETB_ALARM = {"ack_at": 0.0}
+# Below this it is an accessory, not an ETB (retail 30th ETB: AED 279-299 / SAR 295).
+ETB_ALARM_MIN_PRICE  = float(os.environ.get("ETB_ALARM_MIN_PRICE", "150"))
+# A listing that blinks out of stock and back within this long keeps its alarm
+# state (an "ok" sticks); only a longer absence re-arms it as a fresh restock.
+ETB_ALARM_REARM_AFTER = 1800
+# Accessories whose titles mention the 30th ETB ("Acrylic Case ... Not for
+# ETB/TTB incl 30th ETB" on Amazon fired the alarm 472 times, 30 Nov-2 Dec 2026).
+_ETB_ACCESSORY_RE = re.compile(
+    r"\b(?:acrylic|case|cases|protector|protectors|sleeve|sleeves|display|holder|stand|storage|"
+    r"organi[sz]er|magnetic|cover|covers|deck box|playmat|insert|divider|frame|not for|for etb|"
+    r"fits|compatible)\b")
 
 
 def _is_30th_etb(title: str) -> bool:
     t = strip_accents(title)
     return ("30th" in t and ("elite trainer" in t or bool(re.search(r"\betb\b", t)))
+            and not _ETB_ACCESSORY_RE.search(t)
             and not title_excluded(title))
 
 
@@ -2320,7 +2332,7 @@ def _etb_candidates(state: dict) -> dict[str, tuple[str, dict]]:
             if not _is_30th_etb(v.get("title", "")):
                 continue
             pv = price_value(v.get("price"))
-            if pv is not None and pv > ETB_ALARM_MAX_PRICE:
+            if pv is not None and (pv > ETB_ALARM_MAX_PRICE or pv < ETB_ALARM_MIN_PRICE):
                 continue
             out.setdefault(str(v["url"]).split("?")[0].rstrip("/"), (site, v))
     return out
@@ -2351,12 +2363,20 @@ async def etb_alarm_tick(state: dict, client: httpx.AsyncClient, max_count: int 
     now = time.time()
     changed = False
     for url in [u for u in alarms if u not in cands]:
-        del alarms[url]                     # sold out or gone: a restock re-arms it
-        changed = True
+        a = alarms[url]
+        if not a.get("gone_at"):
+            a["gone_at"] = now              # blinked out: keep its state for a while
+            changed = True
+        elif now - float(a["gone_at"]) > ETB_ALARM_REARM_AFTER:
+            del alarms[url]                 # really gone: a later restock re-arms it
+            changed = True
     for url, (site, v) in cands.items():
         a = alarms.get(url)
         if a is None:
             a = alarms[url] = {"first": now, "last": 0.0, "count": 0, "acked": False}
+            changed = True
+        elif a.get("gone_at"):
+            a.pop("gone_at", None)          # back within the grace period: same alarm, "ok" sticks
             changed = True
         if not a["acked"] and _ETB_ALARM["ack_at"] >= a["first"]:
             a["acked"] = True
