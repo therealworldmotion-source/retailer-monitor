@@ -2026,6 +2026,36 @@ AMAZON_JUNK = ("sticker", "pencil case", "colouring", "coloring", "guide to", "h
                "illustration rare", "double rare", "/159", "/159 ")
 
 
+# 30th Anniversary items on Amazon count only near retail price (Gurps, 3 Dec
+# 2026: "only show 30th products on amazon if its around rrp not dumb pricing").
+# Max AED by product type, from what UAE/Saudi shops charge (Kinokuniya, Card
+# Capital, Wadi, Dunez, Crunch): first match wins. Above the cap the listing is
+# treated as not buyable: no new/restock/price alert and no ETB alarm.
+AMAZON_30TH_RRP_CAPS = (
+    (r"ultra premium", 700),
+    (r"booster (?:box|display)|display box|36[\s-]?pack", 950),
+    (r"elite trainer|\betb\b", 330),
+    (r"booster bundle", 180),
+    (r"mini tins?", 110),
+    (r"\btins?\b", 210),
+    (r"blister", 95),
+    (r"battle deck", 125),
+    (r"poster", 160),
+    (r"ex box|ex collection", 220),
+    (r"premium collection|collection", 300),
+    (r"booster|sleeved", 35),
+)
+AMAZON_30TH_DEFAULT_CAP = 350
+
+
+def _amazon_30th_cap(title: str) -> float:
+    t = strip_accents(title)
+    for pat, cap in AMAZON_30TH_RRP_CAPS:
+        if re.search(pat, t):
+            return float(cap)
+    return float(AMAZON_30TH_DEFAULT_CAP)
+
+
 def _amazon_relevant(title: str) -> str | None:
     t = strip_accents(title)
     if any(j in t for j in AMAZON_JUNK):
@@ -2167,6 +2197,17 @@ async def check_amazon_ae(state: dict, client: httpx.AsyncClient) -> dict:
             log.warning("Amazon.ae: 0 relevant products parsed — filters or layout may have changed")
             return state
 
+        overpriced = 0
+        for v in current.values():
+            if v.get("term") != "30th anniversary":
+                continue
+            pv = price_value(v.get("price"))
+            if pv is not None and pv > _amazon_30th_cap(v.get("title", "")):
+                overpriced += bool(v.get("available"))
+                v["available"] = False          # scalper price: not a buy, never alerted
+                v["overpriced"] = True
+        if overpriced:
+            log.info("Amazon.ae: %d 30th listing(s) in stock but above RRP (ignored)", overpriced)
         log.info("Amazon.ae: %d relevant product(s)%s", len(current), " [PARTIAL]" if partial else "")
         if state.get("_amazon_fail_streak"):
             log.info("Amazon.ae: recovered after %s failed pass(es)", state["_amazon_fail_streak"])
@@ -2229,14 +2270,18 @@ async def check_amazon_ae(state: dict, client: httpx.AsyncClient) -> dict:
             await send_telegram("\n".join(lines), client)
             log.info("Amazon.ae: baseline sent (%d products)", len(current))
         else:
+            # Same rule as every store: only stock you can buy (a sold-out or
+            # above-RRP new listing is remembered silently and alerts once it is
+            # buyable).
             new_products, restocked = [], []
             for asin, prod in current.items():
                 if asin not in prev:
-                    new_products.append(prod)
+                    if prod["available"]:
+                        new_products.append(prod)
                 elif prod["available"] and not prev[asin].get("available"):
                     restocked.append(prod)
             if new_products:
-                lines = [f"<b>🆕 AMAZON.AE — {len(new_products)} New Listing(s)!</b>"]
+                lines = [f"<b>🆕 AMAZON.AE — {len(new_products)} New In-Stock Listing(s)!</b>"]
                 for v in new_products:
                     tag = " 🎂" if v["term"] == "30th anniversary" else ""
                     lines.append(fmt_product(v) + tag)
@@ -2248,7 +2293,8 @@ async def check_amazon_ae(state: dict, client: httpx.AsyncClient) -> dict:
                     lines.append(fmt_product(v, "✅"))
                 await send_telegram("\n".join(lines), client)
                 log_events("amazon_ae", "restock", restocked)
-            await alert_price_changes("amazon_ae", "📦 AMAZON.AE", prev, current, client)
+            await alert_price_changes("amazon_ae", "📦 AMAZON.AE", prev,
+                                      {k: v for k, v in current.items() if not v.get("overpriced")}, client)
             if not (new_products or restocked):
                 log.info("Amazon.ae: no changes")
 
@@ -5229,123 +5275,80 @@ def _crunch_from_product(p: dict) -> dict:
     }
 
 
+CRUNCH_LIST = f"{CRUNCH_BASE}/product-category/trading-card-games/pokemon/"
+CRUNCH_MAX_PAGES = 25
+_CRUNCH_CARD_RE = re.compile(
+    r'<div class="([^"]*\btype-product\b[^"]*)"[^>]*>(.*?)(?=<div class="[^"]*\btype-product\b|'
+    r'<nav class="woocommerce-pagination|$)', re.S)
+
+
+def _crunch_cards(page_html: str) -> list[dict]:
+    import html as _html
+    out = []
+    for cls, body in _CRUNCH_CARD_RE.findall(page_html):
+        link = re.search(r'href="(https://cruncharcade\.com/product/[^"#?]+)"', body)
+        name = re.search(r'class="[^"]*(?:woocommerce-loop-product__title|product-title)[^"]*"[^>]*>'
+                         r'(?:\s*<a[^>]*>)?\s*([^<]+)', body)
+        if not link or not name:
+            continue
+        amounts = re.findall(r'amount"><bdi>\s*([\d,]+(?:\.\d+)?)', body)
+        price = f"AED {amounts[-1].replace(',', '').removesuffix('.00')}" if amounts else "N/A"
+        out.append({"title": _html.unescape(name.group(1)).strip(), "url": link.group(1),
+                    "price": price,
+                    "available": "outofstock" not in cls and ("instock" in cls or "onbackorder" in cls)})
+    return out
+
+
 async def check_cruncharcade(state: dict, client: httpx.AsyncClient) -> dict:
-    """Crunch Arcade — WooCommerce Pokemon TCG via the open REST API."""
+    """Crunch Arcade (WooCommerce). Since ~2 Dec 2026 its Store API answers
+    401 "REST API restricted to authenticated users" to everyone, so this
+    reads the public Pokemon TCG category pages (12 products a page, newest
+    first, in/out-of-stock marked on each product card)."""
     log.info("Checking Crunch Arcade...")
-    current: dict[str, dict] = {}
     try:
         await asyncio.sleep(random.uniform(1, 3))
-        prods: dict[int, dict] = {}
-        failed = False      # any request that did not answer: this pass is partial
-
-        async def _page(url: str) -> list[dict]:
-            nonlocal failed
+        found: dict[str, dict] = {}
+        failed = False
+        last_page = 1
+        page = 1
+        while page <= min(last_page, CRUNCH_MAX_PAGES):
+            url = CRUNCH_LIST if page == 1 else f"{CRUNCH_LIST}page/{page}/"
             try:
-                r = await _shopify_get(url, referer=f"{CRUNCH_BASE}/", timeout=30, label="Crunch Arcade")
+                r = await client.get(url, headers=get_headers(f"{CRUNCH_BASE}/"), timeout=30)
             except Exception as exc:
-                log.warning("Crunch Arcade: %s for %s", type(exc).__name__, url)
+                log.warning("Crunch Arcade: %s on page %d", type(exc).__name__, page)
                 failed = True
-                return []
-            if r.status_code == 400:
-                return []           # WooCommerce: page number past the last page
+                break
             if r.status_code != 200:
-                log.warning("Crunch Arcade: HTTP %s for %s", r.status_code, url)
+                log.warning("Crunch Arcade: HTTP %s on page %d", r.status_code, page)
                 failed = True
-                return []
-            try:
-                return r.json()
-            except Exception:
-                failed = True
-                return []
-
-        async def _collect(urls):
-            for url in urls:
-                n = len(prods)
-                for p in await _page(url):
-                    if title_excluded(p.get("name") or ""):
-                        continue
-                    prods[p.get("id")] = p
-                await asyncio.sleep(random.uniform(0.3, 0.7))
-
-        # 1. the store's own Pokemon category (authoritative)
-        await _collect([f"{CRUNCH_API}?category={CRUNCH_CATEGORY}&per_page=100&page={p}" for p in (1, 2, 3)])
-
-        # 2. keyword supplements — catch items filed outside the Pokemon category
-        await _collect([f"{CRUNCH_API}?search={urllib.parse.quote_plus(t)}&per_page=100&page=1"
-                        for t in CRUNCH_SEARCH_TERMS])
-
-        # Filter: category entries are trusted; keyword extras must look Pokemon/TCG.
-        for pid, p in list(prods.items()):
-            title = p.get("name") or ""
-            if is_pokemon_title(title) or any(h in strip_accents(title) for h in SHOPIFY_TCG_HINTS):
-                current[str(pid)] = _crunch_from_product(p)
-            else:
-                # Keep an entry found via keyword only if it still has a card-signal word
-                if any(h in strip_accents(title) for h in ("mega evolution", "30th", "tcg")):
-                    current[str(pid)] = _crunch_from_product(p)
-
-        if not current:
+                break
+            cards = _crunch_cards(r.text)
+            if page == 1:
+                nums = [int(n) for n in re.findall(r'/product-category/trading-card-games/pokemon/page/(\d+)/', r.text)]
+                last_page = max(nums) if nums else 1
+            if not cards:
+                if page == 1:
+                    failed = True
+                break
+            for c in cards:
+                if not title_excluded(c["title"]):
+                    found[c["url"]] = c
+            page += 1
+            await asyncio.sleep(random.uniform(1.0, 2.0))
+        if not found:
             log.warning("Crunch Arcade: no Pokemon products found")
             return state
-
         mark_ok(state, "cruncharcade")
-        log.info("Crunch Arcade: %d Pokemon products, %d in stock",
-                 len(current), sum(1 for v in current.values() if v["available"]))
-
+        log.info("Crunch Arcade: %d Pokemon products over %d page(s), %d in stock%s", len(found), page - 1,
+                 sum(1 for v in found.values() if v["available"]), " (partial)" if failed else "")
         prev = state.get("cruncharcade") or {}
-        first_run = not prev
-
-        if first_run:
-            in_stock = [v for v in current.values() if v["available"]]
-            lines = [f"<b>🎮 CRUNCH ARCADE — Monitoring Started ({len(current)} products)</b>"]
-            if in_stock:
-                lines.append(f"\n✅ <b>In Stock ({len(in_stock)}):</b>")
-                lines += [fmt_product(v) for v in in_stock[:20]]
-            oos = len(current) - len(in_stock)
-            if oos:
-                lines.append(f"\n❌ Out of stock: {oos}")
-            await send_telegram("\n".join(lines), client)
-            log.info("Crunch Arcade: baseline sent (%d products)", len(current))
-        else:
-            # Same rule as every other store: alert only on stock you can buy —
-            # a new product that is in stock, or a known one coming back. New
-            # out-of-stock listings are remembered silently (until 6 Nov 2026
-            # every new listing was listed, and the same 11 re-sent hourly).
-            new_products, restocked, went_oos, new_oos = [], [], [], []
-            for pid, pd in current.items():
-                if pid not in prev:
-                    (new_products if pd["available"] else new_oos).append(pd)
-                elif pd["available"] != bool(prev[pid].get("available")):
-                    (restocked if pd["available"] else went_oos).append(pd)
-            if new_oos:
-                log.info("Crunch Arcade: %d new listing(s) out of stock (not alerting)", len(new_oos))
-            if new_products:
-                tag = "🚨🎉 30th ANNIVERSARY — " if _is_30th(new_products) else ""
-                lines = [f"<b>{tag}🆕 CRUNCH ARCADE — {len(new_products)} New In-Stock Product(s)!</b>"]
-                lines += [fmt_product(v) for v in new_products]
-                await send_telegram("\n".join(lines), client)
-                log_events("cruncharcade", "new", new_products)
-            if restocked:
-                tag = "🚨🎉 30th ANNIVERSARY — " if _is_30th(restocked) else ""
-                lines = [f"<b>{tag}🟢 CRUNCH ARCADE — {len(restocked)} Back In Stock!</b>"]
-                lines += [fmt_product(v, "✅") for v in restocked]
-                await send_telegram("\n".join(lines), client)
-                log_events("cruncharcade", "restock", restocked)
-            if went_oos:
-                log.info("Crunch Arcade: %d went OOS (not alerting)", len(went_oos))
-            await alert_price_changes("cruncharcade", "🎮 CRUNCH ARCADE", prev, current, client)
-            if not (new_products or restocked):
-                log.info("Crunch Arcade: no changes")
-
-        # Keep what a pass did not see: on a partial pass (a request failed)
-        # everything carries forward as it was; on a full pass a product must be
-        # missing twice before it counts as gone (its return in stock then alerts).
-        if failed:
-            log.warning("Crunch Arcade: partial pass — keeping %d unseen product(s)",
-                        sum(1 for k in prev if k not in current))
-            state["cruncharcade"] = {**prev, **current}
-        else:
-            state["cruncharcade"], _ = _age_missing(prev, current)
+        if prev and all(str(k).isdigit() for k in prev):
+            # State from the old API checker is keyed by product id: rebase silently.
+            state["cruncharcade"] = found
+            log.info("Crunch Arcade: moved to page reading — baselined %d products silently", len(found))
+            return state
+        await _store_alerts(state, client, "cruncharcade", "🎮 CRUNCH ARCADE", prev, found, failed)
     except Exception as exc:
         log.error("Crunch Arcade check failed: %s", exc)
     return state
@@ -6816,7 +6819,8 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         await asyncio.sleep(20)
         last: dict[str, float] = {"cardscap_discovery": time.monotonic() - CARDSCAP_DISCOVER_EVERY + 120}
         while True:
-            for key, fn, every in (("duneztcg", check_duneztcg, INTERVALS.get("duneztcg", 180)),
+            for key, fn, every in (("cruncharcade", check_cruncharcade, INTERVALS.get("cruncharcade", 150)),
+                                   ("duneztcg", check_duneztcg, INTERVALS.get("duneztcg", 180)),
                                    ("cardscapital", check_cardscapital, INTERVALS.get("cardscapital", 240)),
                                    ("cardscap_discovery", discover_cardscapital, CARDSCAP_DISCOVER_EVERY)):
                 if key == "cardscap_discovery":
@@ -6980,9 +6984,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
                 headless_tasks.append(("dabdoob", check_dabdoob(state, client)))
                 last_dabdoob = now
 
-            if "cruncharcade" not in DISABLED_RETAILERS and now - last_cruncharcade >= INTERVALS.get("cruncharcade", 120):
-                headless_tasks.append(("cruncharcade", check_cruncharcade(state, client)))
-                last_cruncharcade = now
+            # Crunch Arcade runs on _paced_stores_loop (14 category pages a pass).
 
             if "waditcg" not in DISABLED_RETAILERS and now - last_waditcg >= INTERVALS.get("waditcg", 120):
                 headless_tasks.append(("waditcg", check_waditcg(state, client)))
