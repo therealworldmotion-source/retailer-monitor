@@ -408,6 +408,8 @@ RETAILER_LABELS = {
     "duneztcg":                  "🏜️ DunezTCG",
     "duneztcg_onepiece":         "🏴\u200d☠️ DunezTCG (OP)",
     "cardscapital":              "🏜️ Card Capital",
+    "boredgame":                 "🎲 Bored Game Co",
+    "boredgame_onepiece":        "🏴\u200d☠️ Bored Game Co (OP)",
     "colorland_toys":            "🧩 Colorland Toys",
     "toycorner":                 "🧸 Toy Corner",
     "otakume":                   "🟡 Otakume",
@@ -5962,6 +5964,81 @@ async def discover_cardscapital(state: dict, client: httpx.AsyncClient) -> dict:
     return state
 
 
+# ─── BORED GAME COMPANY (tcg.boredgamecompany.com/ae, UAE, Saleor storefront) ──
+# Added 3 Dec 2026. The category pages are server-rendered and embed the
+# storefront's product data (name, slug, startingPrice in fils, isAvailable,
+# isPreorder, brand attribute), in-stock first, so anything new or back in stock
+# lands on the first page. robots.txt allows everything but cart/checkout. The
+# Pokemon page also embeds a short cross-game "featured" strip (Magic, Yu-Gi-Oh,
+# MetaZoo): products are split by their own Brand attribute.
+
+BGC_BASE = "https://tcg.boredgamecompany.com"
+BGC_PAGES = ("/ae/en/products/tcg/pokemon", "/ae/en/products/tcg/one-piece")
+BGC_KEYS = {"pokemon": ("boredgame", "🎲 BORED GAME CO"),
+            "one piece": ("boredgame_onepiece", "🏴‍☠️ BORED GAME CO (ONE PIECE)")}
+
+
+def _bgc_products(page_html: str) -> dict:
+    out = {}
+    for chunk in page_html.split('{id:"UHJvZHVjdD')[1:]:
+        m = re.match(r'[^"]*",slug:"([^"]+)",name:"((?:[^"\\]|\\.)*)"', chunk)
+        if not m:
+            continue
+        body = chunk[:5000]
+        try:
+            name = json.loads(f'"{m.group(2)}"')
+        except Exception:
+            name = m.group(2)
+        price = re.search(r'startingPrice:(?:\$R\[\d+\]=)?\{amount:(\d+),currency:"(\w+)"\}', body)
+        flag = lambda k: bool(re.search(k + r':(?:!0|true)\b', body))
+        brand = re.search(r'slug:"tcg-brand",name:"Brand",values:(?:\$R\[\d+\]=)?\[([^\]]*)\]', body)
+        b = strip_accents(brand.group(1)) if brand else ""
+        game = "pokemon" if "pokemon" in b else ("one piece" if "one piece" in b else None)
+        if not game:
+            continue
+        out[m.group(1)] = {
+            "title": name,
+            "url": f"{BGC_BASE}/ae/en/product/{m.group(1)}",
+            "price": (f"{price.group(2)} {int(price.group(1)) / 100:,.2f}".replace(".00", "") if price else "N/A"),
+            "available": flag("isAvailable") or (flag("isPreorder") and flag("isAvailableForPurchase")),
+            "game": game,
+        }
+    return out
+
+
+async def check_boredgame(state: dict, client: httpx.AsyncClient) -> dict:
+    log.info("Checking Bored Game Company...")
+    try:
+        await asyncio.sleep(random.uniform(1, 3))
+        found: dict[str, dict] = {}
+        failed = False
+        for path in BGC_PAGES:
+            try:
+                r = await client.get(BGC_BASE + path, headers=get_headers(f"{BGC_BASE}/ae/en"), timeout=30)
+            except Exception as exc:
+                log.warning("Bored Game Co: %s on %s", type(exc).__name__, path)
+                failed = True
+                continue
+            if r.status_code != 200 or '{id:"UHJvZHVjdD' not in r.text:
+                log.warning("Bored Game Co: HTTP %s / no product data on %s", r.status_code, path)
+                failed = True
+                continue
+            found.update(_bgc_products(r.text))
+            await asyncio.sleep(random.uniform(1.0, 2.0))
+        if not found:
+            log.warning("Bored Game Co: no products found")
+            return state
+        for game, (key, headline) in BGC_KEYS.items():
+            group = {k: {kk: vv for kk, vv in v.items() if kk != "game"} for k, v in found.items() if v["game"] == game}
+            mark_ok(state, key)
+            log.info("Bored Game Co (%s): %d products, %d in stock%s", game, len(group),
+                     sum(1 for v in group.values() if v["available"]), " (partial)" if failed else "")
+            await _store_alerts(state, client, key, headline, state.get(key) or {}, group, failed)
+    except Exception as exc:
+        log.error("Bored Game Co check failed: %s", exc)
+    return state
+
+
 # ─── LITTLE THINGS ME (Shopify JSON) ─────────────────────────────────────────
 
 LT_SEARCH_EVERY = 5
@@ -6585,6 +6662,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         "waditcg":              {"label": "🏜️ Wadi TCG",               "ok": None, "time": ""},
         "duneztcg":             {"label": "🏜️ DunezTCG",               "ok": None, "time": ""},
         "cardscapital":         {"label": "🏜️ Card Capital",           "ok": None, "time": ""},
+        "boredgame":            {"label": "🎲 Bored Game Co",          "ok": None, "time": ""},
         "legends_onepiece":     {"label": "🏴‍☠️ Legends (OP)",      "ok": None, "time": ""},
         "otakume_onepiece":     {"label": "🏴‍☠️ Otakume (OP)",      "ok": None, "time": ""},
     }
@@ -6648,7 +6726,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         "little_things", "little_things_onepiece", "lt_30th", "littlethings_backend",
         "little_things_lorcana", "otakume", "otakume_onepiece", "otakume_lorcana",
         "pinca", "toybox", "elctoys", "kinokuniya", "kinokuniya_lorcana",
-        "cruncharcade", "waditcg", "duneztcg", "cardscapital",
+        "cruncharcade", "waditcg", "duneztcg", "cardscapital", "boredgame",
     }
 
     # A site that fails, gets one check through, then fails again used to ping
@@ -6682,7 +6760,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
 
     # ── Timers ────────────────────────────────────────────────────────────────
     last_otakume = 0.0
-    last_virgin = last_virgin_op = last_legends = last_colorland = last_magrudy = last_zgames = last_geekay = last_little_things = last_little_things_op = last_toycorner = last_kinokuniya = last_kinokuniya_event = last_elctoys = last_kino_discovery = last_virgin_sitemap = last_lt_backend = last_amazon = last_pinca = last_toybox = last_onepiece = last_dabdoob = last_cruncharcade = last_waditcg = 0.0
+    last_virgin = last_virgin_op = last_legends = last_colorland = last_magrudy = last_zgames = last_geekay = last_little_things = last_little_things_op = last_toycorner = last_kinokuniya = last_kinokuniya_event = last_elctoys = last_kino_discovery = last_virgin_sitemap = last_lt_backend = last_amazon = last_pinca = last_toybox = last_onepiece = last_dabdoob = last_cruncharcade = last_waditcg = last_boredgame = 0.0
     last_lorcana: dict[str, float] = {}   # per-Lorcana-watcher timers
     lorcana_announced = False             # one-time "Lorcana now live" banner
     last_ctx_refresh = 0.0
@@ -6989,6 +7067,10 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
             if "waditcg" not in DISABLED_RETAILERS and now - last_waditcg >= INTERVALS.get("waditcg", 120):
                 headless_tasks.append(("waditcg", check_waditcg(state, client)))
                 last_waditcg = now
+
+            if "boredgame" not in DISABLED_RETAILERS and now - last_boredgame >= INTERVALS.get("boredgame", 120):
+                headless_tasks.append(("boredgame", check_boredgame(state, client)))
+                last_boredgame = now
 
             # DunezTCG and Card Capital run on their own loop (_paced_stores_loop):
             # their paced passes take ~1 min and would stall this gather.
