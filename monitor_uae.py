@@ -495,15 +495,16 @@ async def _send_delayed_forward(original_message: str, client: httpx.AsyncClient
         log.warning("Delayed forward outer error: %s", exc)
 
 
-async def send_telegram(message: str, client: httpx.AsyncClient) -> int | None:
-    """Send a Telegram message, splitting if needed. Returns message_id of first chunk."""
+async def send_telegram(message: str, client: httpx.AsyncClient, *, forward: bool = True) -> int | None:
+    """Send a Telegram message, splitting if needed. Returns message_id of first chunk.
+    forward=False keeps it out of the secondary chat (monitor-health notes)."""
     if not TELEGRAM_ENABLED:
         log.info("[TELEGRAM DISABLED] %s", message[:120])
         return None
 
     # Schedule the delayed forward BEFORE we await the primary send, so its
     # 120s timer starts from approximately the same moment we send to the user.
-    if TELEGRAM_CHAT_ID_DELAYED:
+    if TELEGRAM_CHAT_ID_DELAYED and forward:
         asyncio.create_task(_send_delayed_forward(message, client))
 
     chunks = []
@@ -1761,19 +1762,42 @@ async def _lt_fetch(url: str, *, timeout: float = 25):
     return await _shopify_get(url, referer=f"{LT_BASE}/", timeout=timeout, label="Little Things")
 
 
+# Whole words only: as bare substrings "tin" matched "Dream Pain-tin-g ... Figure"
+# and "card" matched "Photo Card Charm Set" (21 Dec 2026 alert).
+_LT_CARD_RE = re.compile(
+    r"\b(?:booster|elite trainer|etb|blister|decks?|tins?|collection box|premium collection|"
+    r"trading cards?|gift box|cards?|upc|ultra premium|ex box|bundle)\b")
+_LT_NOT_CARD_RE = re.compile(
+    r"\b(?:figures?|figurines?|statues?|charms?|plush|keychains?|key ?rings?|puzzles?|coin set|pin set|"
+    r"mugs?|notebooks?|figuarts|funko)\b")
+_LT_OTHER_GAME_RE = re.compile(
+    r"one[ -]piece|yu-?gi-?oh|digimon|lorcana|dragon ball|magic the gathering|my little pony|naruto|weiss")
+
+
+def _lt_cardish(text: str) -> bool:
+    """A card product: says TCG outright, or has a card word and no toy word."""
+    t = strip_accents(text)
+    if re.search(r"\btcg\b", t):
+        return True
+    return bool(_LT_CARD_RE.search(t)) and not _LT_NOT_CARD_RE.search(t)
+
+
 def _lt_is_tcg(title: str) -> bool:
-    """Pokemon TCG product — 'pokemon'/'pikachu' plus a card-product word, so
-    plushes/figures/books found outside the collection stay out."""
-    if not is_pokemon_title(title):
+    """Pokemon TCG product found outside the pokemon-tcg collection. A "30th
+    Anniversary/Celebration" card product counts even without the word Pokemon."""
+    if title_excluded(title) or not _lt_cardish(title):
         return False
-    return any(h in strip_accents(title) for h in LT_TCG_HINTS)
+    if is_pokemon_title(title):
+        return True
+    t = strip_accents(title)
+    return ("30th" in t and ("annivers" in t or "celebration" in t) and not _LT_OTHER_GAME_RE.search(t))
 
 
 def _lt_is_onepiece_tcg(title: str) -> bool:
     tl = strip_accents(title)
     if "one piece" not in tl and "one-piece" not in tl:
         return False
-    return any(h in tl for h in LT_TCG_HINTS)
+    return not title_excluded(title) and _lt_cardish(title)
 
 
 def _lt_from_feed(fp: dict) -> dict:
@@ -1787,6 +1811,8 @@ def _lt_from_feed(fp: dict) -> dict:
         "price":      f"AED {vs[0].get('price', '0')}",
         "available":  any(v.get("available") for v in vs),
         "variant_id": av.get("id"),
+        "src":        "feed",
+        "pub":        fp.get("published_at") or "",
     }
 
 
@@ -1821,7 +1847,7 @@ def _lt_backend_term(slug: str) -> str | None:
     hay = strip_accents(re.sub(r"[-_/]+", " ", slug))
     for t in LT_BACKEND_TERMS:
         if t in hay:
-            if t in ("pokemon", "pikachu") and not any(h in hay for h in LT_TCG_HINTS):
+            if t in ("pokemon", "pikachu") and not (any(h in hay for h in LT_TCG_HINTS) and _lt_cardish(hay)):
                 continue
             return t
     return None
@@ -1920,8 +1946,10 @@ async def check_littlethings_backend(state: dict, client: httpx.AsyncClient) -> 
         if prev_prod:
             fresh = [h for h in matched if h not in prev_prod][:15]
             for h in fresh:
+                # Not available until the store says so: this used to default to
+                # True, so a refused product page was announced as in stock.
                 info = {"title": h.replace("-", " ").title(), "url": matched[h], "price": "N/A",
-                        "available": True, "variant_id": None, "term": _lt_backend_term(h)}
+                        "available": False, "variant_id": None, "term": _lt_backend_term(h)}
                 try:
                     await asyncio.sleep(random.uniform(0.6, 1.2))
                     rj = await _lt_fetch(f"https://littlethingsme.com/products/{h}.js", timeout=20)
@@ -1976,7 +2004,16 @@ async def check_littlethings_backend(state: dict, client: httpx.AsyncClient) -> 
             for h, a, b in staged:
                 lines.append(f'  <a href="https://littlethingsme.com/collections/{h}">{h}</a>: {a} → <b>{b}</b> products')
             await send_telegram("\n".join(lines), client)
+        # Only stock you can buy, and nothing the other Little Things watchers
+        # already hold as in stock (they announced it).
+        quiet = [h for h, i in new_hits if not i["available"]
+                 or ((state.get("little_things") or {}).get(h) or {}).get("available")
+                 or not _lt_cooldown_ok(state, h)]
+        if quiet:
+            log.info("LT backend: %d new page(s) sold out or already announced (not alerting)", len(quiet))
+        new_hits = [(h, i) for h, i in new_hits if h not in quiet]
         if new_hits:
+            _lt_mark_alerted(state, [h for h, _ in new_hits])
             lines = [f"<b>🗺️🆕 LITTLE THINGS — {len(new_hits)} NEW product page(s) in the store!</b>"]
             for h, info in new_hits:
                 icon = "✅" if info["available"] else "👀"
@@ -4735,6 +4772,7 @@ async def check_elctoys(state: dict, client: httpx.AsyncClient) -> dict:
         bases = [URLS["elctoys"], URLS.get("elctoys_accented")]
         bases = [b for b in bases if b]
         partial = False
+        items_read = 0
 
         for base in bases:
             page_num = 1
@@ -4770,6 +4808,7 @@ async def check_elctoys(state: dict, client: httpx.AsyncClient) -> dict:
                          page_num, len(items), "new" if new_theme else "legacy")
                 if not items:
                     break
+                items_read += len(items)
 
                 for item in items:
                     if new_theme:
@@ -4829,6 +4868,8 @@ async def check_elctoys(state: dict, client: httpx.AsyncClient) -> dict:
 
         if not current:
             log.warning("ELC Toys: no Pokemon TCG products parsed")
+            if items_read and not partial:
+                mark_ok(state, "elctoys")       # every page read, the store just lists no cards
             return state
 
         log.info("ELC Toys: %d Pokemon TCG product(s)", len(current))
@@ -6098,15 +6139,26 @@ async def check_little_things(state: dict, client: httpx.AsyncClient) -> dict:
         # Newest-published store-wide feed (mirrors Kinokuniya's KINO_FEED_URL):
         # a TCG product filed outside the pokemon-tcg collection — or a brand-new
         # listing — appears at the top of /products.json before it is searchable.
-        try:
-            fr = await _lt_fetch(LT_FEED_URL, timeout=30)
-            if fr.status_code == 200:
-                for fp in json.loads(fr.content).get("products", []):
-                    h = fp.get("handle")
-                    if h and h not in current and _lt_is_tcg(fp.get("title", "")):
-                        current[h] = _lt_from_feed(fp)
-        except Exception as exc:
-            log.warning("Little Things: newest feed failed: %s", exc)
+        # check_lt_newest reads that list every minute; only fetch it here when
+        # that reader is not getting through.
+        feed_ok = False
+        if not _lt_newest_fresh(state):
+            try:
+                fr = await _lt_fetch(LT_FEED_URL, timeout=30)
+                if fr.status_code == 200:
+                    for fp in json.loads(fr.content).get("products", []):
+                        h = fp.get("handle")
+                        if h and h not in current and _lt_is_tcg(fp.get("title", "")):
+                            current[h] = _lt_from_feed(fp)
+                    feed_ok = True
+            except Exception as exc:
+                log.warning("Little Things: newest feed failed: %s", exc)
+        # Products known only from the newest list must not drop out of state
+        # because this pass didn't read it, or they are "new" again next time.
+        if not feed_ok:
+            for h, v in (state.get("little_things") or {}).items():
+                if h not in current and isinstance(v, dict) and v.get("src") == "feed":
+                    current[h] = v
 
         # Supplement the collection with Shopify search (plain + accented
         # 'Pokémon') to catch Pokemon products filed OUTSIDE the pokemon-tcg
@@ -6215,6 +6267,8 @@ async def check_little_things(state: dict, client: httpx.AsyncClient) -> dict:
             new_products, restocked, went_oos = [], [], []
             new_pids, restock_pids = [], []
             for pid, prod in current.items():
+                if prod["available"] and _lt_newest_has(state, pid):
+                    continue                    # the newest-list reader handles this one
                 if pid not in prev:
                     if prod["available"] and _lt_cooldown_ok(state, pid):
                         new_products.append(prod); new_pids.append(pid)
@@ -6345,6 +6399,16 @@ async def check_lt_30th(state: dict, client: httpx.AsyncClient) -> tuple[dict, b
     except Exception as exc:
         log.warning("LT 30th: fetch failed: %s", exc)
         return state, False
+    if resp.status_code == 404:
+        # The store took the collection down (23 Dec 2026). Forget its products
+        # rather than hold their last availability forever.
+        changed = bool(state.get("lt_30th"))
+        if _LT30["last_status"] != 404:
+            log.info("LT 30th: the store's 30th collection page is gone (404)")
+        _LT30["last_status"] = 404
+        state["lt_30th"] = {}
+        state["_lt30_started"] = True
+        return state, changed
     if resp.status_code != 200:
         if resp.status_code == 429:
             _LT30["backoff_until"] = time.time() + 120   # never let this watcher get the store IP-limited
@@ -6401,13 +6465,15 @@ async def check_lt_30th(state: dict, client: httpx.AsyncClient) -> tuple[dict, b
 
     # Keep the main checker's view in step so it doesn't re-announce the flip.
     main = state.get("little_things") or {}
+    known_in = {h for h, v in main.items() if isinstance(v, dict) and v.get("available")}
     for h, prod in current.items():
         if h in main:
             main[h]["available"] = prod["available"]
             if prod.get("variant_id"):
                 main[h]["variant_id"] = prod["variant_id"]
 
-    to_alert = [(h, prod, is_new) for h, prod, is_new in live if _lt_cooldown_ok(state, h)]
+    to_alert = [(h, prod, is_new) for h, prod, is_new in live
+                if _lt_cooldown_ok(state, h) and h not in known_in and not _lt_newest_has(state, h)]
     if to_alert:
         prods = [prod for _, prod, _ in to_alert]
         lines = [f"<b>🚨🎉 LITTLE THINGS — 30th ANNIVERSARY LIVE ({len(prods)})!</b>", ""]
@@ -6424,6 +6490,128 @@ async def check_lt_30th(state: dict, client: httpx.AsyncClient) -> tuple[dict, b
         log.info("LT 30th: alerted %d product(s)", len(prods))
         changed = True
     return state, changed
+
+
+# ─── LITTLE THINGS — NEWEST-PRODUCTS LIST (plain client, Pokemon + One Piece) ─
+#
+# 22-23 Dec 2026: the store refused the collection page on every check for 20
+# hours, so two 30th Anniversary listings (UPC + portfolio, ex Tin) were missed.
+# The same store openly serves its store-wide newest-products list to a plain,
+# honestly named client, so this reads that list and nothing else: one request a
+# minute, the 250 most recently published products (about six weeks) with live
+# availability. If the store refuses it, it backs off; it is never disguised.
+
+LT_NEWEST_URL      = LT_BASE + "/products.json?limit=250"
+LT_NEWEST_INTERVAL = int(os.environ.get("LT_NEWEST_INTERVAL", "60"))
+LT_NEWEST_MAX_WAIT = 600
+LT_NEWEST_HDR      = {"User-Agent": "retail-stock-monitor/1.0", "Accept": "application/json"}
+LT_NEWEST_MIN      = 50     # fewer products than this is a broken answer, not the store
+LT_RESTOCK_MIN_OOS = 2      # sold out this many reads in a row before a return is a restock
+_LTN = {"fails": 0, "last_status": 0}
+
+
+def _lt_newest_fresh(state: dict) -> bool:
+    """True while the newest-list reader is getting through."""
+    last = float((state.get("_last_ok") or {}).get("lt_newest") or 0)
+    return time.time() - last < 3 * LT_NEWEST_INTERVAL + 30
+
+
+def _lt_newest_has(state: dict, handle: str) -> bool:
+    """The newest-list reader already holds this product as in stock, or as sold
+    out for one read only (a basket blip). Other watchers must not announce it."""
+    if not _lt_newest_fresh(state):
+        return False
+    s = (state.get("_lt_newest") or {}).get(handle)
+    if not s or time.time() - float(s.get("t") or 0) > 3 * LT_NEWEST_INTERVAL + 30:
+        return False                            # not on the list any more: the full checker owns it
+    return bool(s.get("a")) or int(s.get("oos", 0)) < LT_RESTOCK_MIN_OOS
+
+
+def _lt_newest_wait() -> float:
+    """Seconds to the next read: normal pace, doubling while the store refuses."""
+    return float(min(LT_NEWEST_INTERVAL * (2 ** min(_LTN["fails"], 5)), LT_NEWEST_MAX_WAIT)
+                 if _LTN["fails"] else LT_NEWEST_INTERVAL)
+
+
+async def check_lt_newest(state: dict, client: httpx.AsyncClient) -> dict:
+    """Read the newest-products list and alert on anything buyable that is new or
+    back. Shares state and alert cooldown with the other Little Things checkers."""
+    try:
+        r = await client.get(LT_NEWEST_URL, headers=LT_NEWEST_HDR, timeout=30)
+        status = r.status_code
+        products = json.loads(r.content).get("products", []) if status == 200 else []
+    except Exception as exc:
+        _LTN["fails"] += 1
+        log.warning("LT newest: read failed (%s) — next try in %.0f s", type(exc).__name__, _lt_newest_wait())
+        return state
+    if status != 200 or len(products) < LT_NEWEST_MIN:
+        _LTN["fails"] += 1
+        log.warning("LT newest: HTTP %s, %d products — next try in %.0f s", status, len(products), _lt_newest_wait())
+        _LTN["last_status"] = status
+        return state
+    if _LTN["fails"] or _LTN["last_status"] != 200:
+        log.info("LT newest: reading the store's newest-products list (%d products)", len(products))
+    _LTN.update(fails=0, last_status=200)
+    mark_ok(state, "lt_newest")
+
+    now = time.time()
+    seen: dict = state.setdefault("_lt_newest", {})
+    oldest = min((p.get("published_at") or "9999") for p in products)
+    counts = []
+    for key, match, headline in (("little_things", _lt_is_tcg, "LITTLE THINGS"),
+                                 ("little_things_onepiece", _lt_is_onepiece_tcg, "LITTLE THINGS (One Piece)")):
+        prev = state.get(key) or {}
+        if not prev:
+            continue                            # the full checker takes the baseline
+        current = {p["handle"]: _lt_from_feed(p) for p in products
+                   if p.get("handle") and match(p.get("title") or "")}
+        counts.append(f"{key}: {len(current)} listed, {sum(1 for v in current.values() if v['available'])} in stock")
+        new_in, restocked = [], []
+        for h, v in current.items():
+            known, s = prev.get(h), seen.get(h)
+            if v["available"]:
+                held = isinstance(known, dict) and known.get("available")
+                if not held and not (s and s.get("a")):
+                    if s and int(s.get("oos", 0)) < LT_RESTOCK_MIN_OOS:
+                        log.info("LT newest: %s back after a brief blip (not alerting)", v["title"][:60])
+                    elif _lt_cooldown_ok(state, h):
+                        (restocked if known else new_in).append((h, v))
+                seen[h] = {"a": True, "oos": 0, "t": now, "k": key}
+            else:
+                # first seen sold out: any later stock is news, so no blip rule
+                oos = int(s.get("oos", 0)) + 1 if s else LT_RESTOCK_MIN_OOS
+                seen[h] = {"a": False, "oos": oos, "t": now, "k": key}
+
+        merged = {**prev, **current}
+        # Taken down (not merely older than the list reaches): forget its stock,
+        # so a relisting alerts. Two misses, because lists flicker.
+        for h, s in seen.items():
+            if s.get("k") != key or h in current:
+                continue
+            old = merged.get(h)
+            if not isinstance(old, dict) or not old.get("pub") or old["pub"] < oldest:
+                continue
+            s["miss"] = int(s.get("miss", 0)) + 1
+            if s["miss"] == 2:
+                merged[h] = {**old, "available": False, "listed": False}
+                s.update(a=False, oos=LT_RESTOCK_MIN_OOS)
+        state[key] = merged
+
+        for group, head, icon in ((new_in, "New In-Stock Product(s)!", "🆕"), (restocked, "Back In Stock!", "✅")):
+            if not group:
+                continue
+            prods = [v for _, v in group]
+            _lt_mark_alerted(state, [h for h, _ in group])      # before the sends: other watchers run meanwhile
+            tag = "🚨🎉 30th ANNIVERSARY — " if _is_30th(prods) else ("🆕 " if group is new_in else "🔥 ")
+            lines = [f"<b>{tag}{headline} — {len(prods)} {head}</b>"] + [_lt_alert_line(v, icon) for v in prods]
+            await send_telegram("\n".join(lines), client)
+            log_events(key, "new" if group is new_in else "restock", prods)
+        await alert_price_changes(key, f"🛍️ {headline}", {h: prev[h] for h in current if h in prev}, current, client)
+
+    for h in [h for h, s in seen.items() if now - float(s.get("t") or 0) > 7 * 86400]:
+        del seen[h]
+    log.info("LT newest: %s", "; ".join(counts) or "waiting for the full checker's baseline")
+    return state
 
 
 # ─── LITTLE THINGS ME — ONE PIECE (Shopify JSON) ─────────────────────────────
@@ -6477,19 +6665,22 @@ async def check_little_things_onepiece(state: dict, client: httpx.AsyncClient) -
         # Newest-published store-wide feed (mirrors Kinokuniya's KINO_FEED_URL):
         # a One Piece TCG product filed outside the one-piece-tcg collection — or
         # a brand-new listing — appears at the top of /products.json early.
+        # check_lt_newest reads that list every minute; only fetch it here when
+        # that reader is not getting through.
         feed_ok = False
-        try:
-            fr = await _lt_fetch(LT_FEED_URL, timeout=30)
-            if fr.status_code == 200:
-                for fp in json.loads(fr.content).get("products", []):
-                    h = fp.get("handle")
-                    if h and h not in current and _lt_is_onepiece_tcg(fp.get("title", "")):
-                        current[h] = {**_lt_from_feed(fp), "src": "feed"}
-                feed_ok = True
-            else:
-                log.warning("Little Things OP: newest feed HTTP %s", fr.status_code)
-        except Exception as exc:
-            log.warning("Little Things OP: newest feed failed: %s", exc)
+        if not _lt_newest_fresh(state):
+            try:
+                fr = await _lt_fetch(LT_FEED_URL, timeout=30)
+                if fr.status_code == 200:
+                    for fp in json.loads(fr.content).get("products", []):
+                        h = fp.get("handle")
+                        if h and h not in current and _lt_is_onepiece_tcg(fp.get("title", "")):
+                            current[h] = _lt_from_feed(fp)
+                    feed_ok = True
+                else:
+                    log.warning("Little Things OP: newest feed HTTP %s", fr.status_code)
+            except Exception as exc:
+                log.warning("Little Things OP: newest feed failed: %s", exc)
         # A product seen only in the newest-products feed must not drop out of
         # state when that one request fails, or the next good pass re-announces
         # it as "New In-Stock" (25 Nov 2026: 84 repeats in 48 h).
@@ -6522,6 +6713,8 @@ async def check_little_things_onepiece(state: dict, client: httpx.AsyncClient) -
         else:
             new_products, restocked, went_oos = [], [], []
             for pid, prod in current.items():
+                if prod["available"] and _lt_newest_has(state, pid):
+                    continue                    # the newest-list reader handles this one
                 if pid not in prev:
                     if prod["available"]:
                         new_products.append(prod)
@@ -6555,6 +6748,82 @@ async def check_little_things_onepiece(state: dict, client: httpx.AsyncClient) -
         log.error("Little Things OP check failed: %s", exc)
 
     return state
+
+
+# ─── "CAN'T READ THIS STORE" NOTES ───────────────────────────────────────────
+#
+# One note when a store has given no usable read for BLIND_AFTER, one when it has
+# been steady again for BLIND_STEADY. Replaces the old FAILING pings, which were
+# silenced for the stores that fail most, so Little Things went dark for 20 h
+# unannounced (22-23 Dec 2026). A store that lets one check an hour through stays
+# "unreadable" rather than flipping back and forth. Amazon is left out on request.
+
+BLIND_AFTER  = int(os.environ.get("BLIND_AFTER", "1800"))
+BLIND_STEADY = 1800
+BLIND_GAP    = 600          # a longer gap than this between good reads is not steady
+BLIND_STORES = {            # store -> success stamps; any one of them counts
+    "🛍️ Little Things":     ("little_things", "lt_newest"),
+    "🟡 Otakume":           ("otakume",),
+    "🅿️ Pinca":             ("pinca",),
+    "🧸 Toybox":            ("toybox",),
+    "🧸 ELC Toys":          ("elctoys",),
+    "📚 Kinokuniya":        ("kinokuniya",),
+    "🇦🇪 Virgin Megastore": ("virgin_megastore",),
+    "🔎 Virgin hidden listings": ("virgin_watch",),
+    "🧩 Colorland Toys":    ("colorland_toys",),
+    "📚 Magrudy":           ("magrudy",),
+    "🧸 Toy Corner":        ("toycorner",),
+    "🧸 Dabdoob":           ("dabdoob",),
+    "🎮 Crunch Arcade":     ("cruncharcade",),
+    "🏜️ Wadi TCG":          ("waditcg",),
+    "🏜️ DunezTCG":          ("duneztcg",),
+    "🏜️ Card Capital":      ("cardscapital",),
+    "🎲 Bored Game Co":     ("boredgame",),
+}
+
+
+def _ago(seconds: float) -> str:
+    m = int(seconds // 60)
+    if m < 60:
+        return f"{m} min"
+    return f"{m // 60} h" if m < 48 * 60 else f"{m // 1440} days"
+
+
+async def store_health_tick(state: dict, client: httpx.AsyncClient, started: float) -> bool:
+    """Send the unreadable / readable-again notes. `started` is when this run
+    began, so time spent stopped never counts. Returns True if state changed."""
+    now = time.time()
+    stamps = state.get("_last_ok") or {}
+    blind: dict = state.setdefault("_blind", {})
+    gone, back = [], []
+    for label, keys in BLIND_STORES.items():
+        keys = [k for k in keys if k not in DISABLED_RETAILERS]
+        if not keys:
+            blind.pop(label, None)
+            continue
+        last = max(float(stamps.get(k) or 0) for k in keys)
+        b = blind.get(label)
+        if b is None:
+            if now - max(last, started) >= BLIND_AFTER:
+                blind[label] = {"since": last or started, "ok_from": 0}
+                gone.append((label, last))
+        elif last > started and now - last <= BLIND_GAP:
+            b["ok_from"] = b.get("ok_from") or now
+            if now - b["ok_from"] >= BLIND_STEADY:
+                back.append((label, now - float(b.get("since") or now)))
+                del blind[label]
+        else:
+            b["ok_from"] = 0
+    if gone:
+        lines = [f"<b>🙈 CAN'T READ {len(gone)} STORE(S) — alerts there may be missed</b>"]
+        lines += [f"  {label} — " + (f"last read {_ago(now - last)} ago" if last else "no read yet") for label, last in gone]
+        lines.append("<i>I keep trying, and I'll tell you when it's steady again.</i>")
+        await send_telegram("\n".join(lines), client, forward=False)
+    if back:
+        lines = [f"<b>👀 READABLE AGAIN — {len(back)} store(s)</b>"]
+        lines += [f"  {label} — was out for about {_ago(d)}" for label, d in back]
+        await send_telegram("\n".join(lines), client, forward=False)
+    return bool(gone or back)
 
 
 # ─── BROWSER FACTORY ──────────────────────────────────────────────────────────
@@ -6647,6 +6916,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         "geekay":               {"label": "🛒 Geekay",               "ok": None, "time": ""},
         "little_things":        {"label": "🛍️ Little Things",        "ok": None, "time": ""},
         "little_things_onepiece": {"label": "🏴‍☠️ Little Things (OP)", "ok": None, "time": ""},
+        "lt_newest":            {"label": "🆕 Little Things newest list", "ok": None, "time": ""},
         "toycorner":            {"label": "🧸 Toy Corner",            "ok": None, "time": ""},
         "kinokuniya":           {"label": "📚 Kinokuniya",            "ok": None, "time": ""},
         "elctoys":              {"label": "🧸 ELC Toys",              "ok": None, "time": ""},
@@ -6672,7 +6942,7 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
 
     status_msg_id: int | None = state.get("status_msg_id")
 
-    HEADLESS_SITES = {"otakume", "virgin_megastore", "virgin_megastore_onepiece", "legends_own_the_game", "colorland_toys", "magrudy", "zgames", "little_things", "little_things_onepiece", "toycorner", "kinokuniya", "elctoys", "virgin_sitemap", "littlethings_backend", "amazon_ae", "pinca", "toybox", "otakume_onepiece", "legends_onepiece", "amazon_onepiece", "dabdoob", "cruncharcade"}
+    HEADLESS_SITES = {"otakume", "virgin_megastore", "virgin_megastore_onepiece", "legends_own_the_game", "colorland_toys", "magrudy", "zgames", "little_things", "little_things_onepiece", "lt_newest", "toycorner", "kinokuniya", "elctoys", "virgin_sitemap", "littlethings_backend", "amazon_ae", "pinca", "toybox", "otakume_onepiece", "legends_onepiece", "amazon_onepiece", "dabdoob", "cruncharcade"}
     HEADLESS_SITES |= {sk for sk, _fn, _lbl in LORCANA_CHECKS}
     HEADED_SITES = set()  # empty — Geekay uses its own Chrome instance, not the headed batch
 
@@ -6716,19 +6986,6 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
     # ── Error tracking — alert on repeated failures ──────────────────────────
     FAIL_COUNTS: dict[str, int] = {}      # consecutive failures per site
     FAIL_ALERTED: dict[str, bool] = {}    # whether we already sent an alert
-    # Amazon throttles Railway's IP on and off all day, so its FAILING pings were
-    # pure noise (7 in 5 h on 19 Sep 2026). Health still shows on the status board.
-    # Shopify's Cloudflare rate-limits the datacenter IP the same way (Nov 2026),
-    # so every Shopify/curl_cffi checker gets the same treatment: log the failure,
-    # show ❌ on the board, but never Telegram-spam a transient 403/429.
-    SILENT_FAIL_SITES = {
-        "amazon_ae", "amazon_onepiece",
-        "little_things", "little_things_onepiece", "lt_30th", "littlethings_backend",
-        "little_things_lorcana", "otakume", "otakume_onepiece", "otakume_lorcana",
-        "pinca", "toybox", "elctoys", "kinokuniya", "kinokuniya_lorcana",
-        "cruncharcade", "waditcg", "duneztcg", "cardscapital", "boredgame",
-    }
-
     # A site that fails, gets one check through, then fails again used to ping
     # FAILING on every cycle (30 pings on 9 Oct). It now has to stay healthy
     # for FAIL_REARM_AFTER seconds before it can ping again.
@@ -6739,16 +6996,8 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         FAIL_COUNTS[site] = FAIL_COUNTS.get(site, 0) + 1
         LAST_FAIL_AT[site] = time.monotonic()
         if FAIL_COUNTS[site] >= 3 and not FAIL_ALERTED.get(site):
-            if site in SILENT_FAIL_SITES:
-                log.warning("%s: %d consecutive failures (Telegram alert suppressed)", site, FAIL_COUNTS[site])
-            else:
-                await send_telegram(
-                    f"⚠️ <b>{site.upper().replace('_', ' ')} — FAILING</b>\n\n"
-                    f"Failed {FAIL_COUNTS[site]} checks in a row.\n"
-                    f"Error: <code>{error_msg[:200]}</code>",
-                    client,
-                )
-                log.warning("%s: alert sent after %d consecutive failures", site, FAIL_COUNTS[site])
+            # Log only: Telegram hears about it from store_health_tick.
+            log.warning("%s: %d consecutive failures (%s)", site, FAIL_COUNTS[site], error_msg[:120])
             FAIL_ALERTED[site] = True
 
     def _track_success(site: str) -> None:
@@ -6787,8 +7036,14 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
                     last_lt = t
                     try:
                         state = await check_little_things(state, client)
-                        _mark("little_things", bool(state.get("little_things")))
-                        _track_success("little_things")
+                        # A refused pass returns state unchanged, so judge by the
+                        # last real read, never by "state has products".
+                        ok = not check_is_stale(state, "little_things", LT_MAIN_INTERVAL)
+                        _mark("little_things", ok)
+                        if ok:
+                            _track_success("little_things")
+                        else:
+                            await _track_failure("little_things", "no usable read")
                     except Exception as exc:
                         log.error("Little Things check failed: %s", exc)
                         _mark("little_things", False)
@@ -6801,8 +7056,12 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
                     last_lt_op = t
                     try:
                         state = await check_little_things_onepiece(state, client)
-                        _mark("little_things_onepiece", bool(state.get("little_things_onepiece")))
-                        _track_success("little_things_onepiece")
+                        ok = not check_is_stale(state, "little_things_onepiece", LT_OP_INTERVAL)
+                        _mark("little_things_onepiece", ok)
+                        if ok:
+                            _track_success("little_things_onepiece")
+                        else:
+                            await _track_failure("little_things_onepiece", "no usable read")
                     except Exception as exc:
                         log.error("Little Things OP check failed: %s", exc)
                         _mark("little_things_onepiece", False)
@@ -6815,7 +7074,10 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
                     await _push_status()
 
                 t = time.monotonic()
-                lt30_every = INTERVALS.get("lt_30th", LT_30TH_INTERVAL) if state.get("lt_30th") else LT_30TH_EMPTY_INTERVAL
+                # The newest-list reader covers 30th items every minute; polling
+                # this collection every 15 s was ~240 mostly refused requests an hour.
+                lt30_every = (LT_30TH_EMPTY_INTERVAL if _lt_newest_fresh(state) or not state.get("lt_30th")
+                              else max(60, INTERVALS.get("lt_30th", LT_30TH_INTERVAL)))
                 if "lt_30th" not in DISABLED_RETAILERS and t - last_30th >= lt30_every:
                     last_30th = t
                     state, changed = await check_lt_30th(state, client)
@@ -6828,6 +7090,36 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
             await asyncio.sleep(2)
 
     lt_task = asyncio.create_task(_little_things_loop())
+
+    async def _lt_newest_loop() -> None:
+        nonlocal state
+        while True:
+            try:
+                if "lt_newest" not in DISABLED_RETAILERS and "little_things" not in DISABLED_RETAILERS:
+                    state = await check_lt_newest(state, client)
+                    _mark("lt_newest", _lt_newest_fresh(state))
+                    save_state(state)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("LT newest loop error: %s", exc)
+            await asyncio.sleep(_lt_newest_wait())
+
+    lt_newest_task = asyncio.create_task(_lt_newest_loop())
+
+    async def _store_health_loop() -> None:
+        started = time.time()
+        while True:
+            await asyncio.sleep(60)
+            try:
+                if await store_health_tick(state, client, started):
+                    save_state(state)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("Store health loop error: %s", exc)
+
+    health_task = asyncio.create_task(_store_health_loop())
 
     # ── Kinokuniya runs on its OWN loop too, every 60 s ───────────────────────
     # In the shared gather a 60 s interval would really be 50-140 s, and its
@@ -7153,6 +7445,8 @@ async def monitor_loop(client: httpx.AsyncClient, browser, headless_browser, pw)
         log.info("Monitor loop cancelled")
     finally:
         lt_task.cancel()
+        lt_newest_task.cancel()
+        health_task.cancel()
         kino_task.cancel()
         probe_task.cancel()
         etb_task.cancel()
@@ -7245,8 +7539,8 @@ async def telegram_listener(client: httpx.AsyncClient, browser, headless_browser
                         f"🧸 Dabdoob: every {INTERVALS.get('dabdoob', 600) // 60} min\n"
                         f"🏴‍☠️ One Piece (Amazon/Virgin): every {INTERVALS.get('onepiece', 180) // 60} min\n"
                         f"🃏 Lorcana ({sum(1 for c in LORCANA_CHECKS if c[0] not in DISABLED_RETAILERS)} stores): every {INTERVALS.get('lorcana', 120) // 60} min\n\n"
-                        "⏸️ Paused: Little Things, Otakume, Pinca, Toybox, ELC — Shopify refuses "
-                        "automated requests from Railway's address.\n\n"
+                        f"🛍️ Little Things newest list: every {LT_NEWEST_INTERVAL}s\n"
+                        "🟡 Otakume, Pinca, Toybox, ELC: every 2 min when they let the bot in\n\n"
                         + "Send <code>stop</code> to pause.",
                         client,
                     )
